@@ -488,7 +488,9 @@ pub fn commit_matches_own_cfg_path(
         return Ok(()); // 纯内存态：无 cfg_path 可对。
     };
     let own_s = own.to_string_lossy().to_string();
-    if c.parts.iter().any(|p| p.path == own_s) {
+    // **2.4.1（P3-02）**：按**无损路径**比较（`commit.json` 的非 UTF-8 part 路径记录在
+    // `path_hex` 里；用 `p.path`（有损）比较会在非 UTF-8 配置路径上误判“不是我的”）。
+    if c.parts.iter().any(|p| p.pathbuf() == own) {
         return Ok(());
     }
     let listed: Vec<&str> = c.parts.iter().map(|p| p.path.as_str()).collect();

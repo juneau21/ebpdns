@@ -478,3 +478,19 @@ mod tests {
         assert!(m.remove_index(99_999).is_none());
     }
 }
+
+/// **2.5.4（P3-03）**：内层 LRU 索引必须用 std `RandomState`（真实字段断言）。
+#[cfg(test)]
+mod hasher_policy_tests {
+    use super::OrderedMap;
+
+    #[test]
+    fn perf254_ordered_map_uses_std_random_state() {
+        let m = OrderedMap::<u64, u64>::new();
+        let h = std::any::type_name_of_val(m.map.hasher());
+        assert!(
+            h.contains("RandomState"),
+            "OrderedMap 内层 HashMap 必须用 std RandomState: {h}"
+        );
+    }
+}

@@ -59,6 +59,19 @@ pub use swap::SwappableCache;
 pub use util::{now_epoch, round1};
 pub use wire::WireEntry;
 
+// **2.5.3（P2-01，回退 2.5.2 PERF-252-H1）**：缓存容器**不使用**非加密快速 hasher。
+//
+// 2.5.2 曾把 `hot` / policy `freq`+`sizes` / wire 表 / 内层 `OrderedMap` 换成
+// `foldhash::fast::RandomState`，并声称“每实例随机种子 ⇒ 保留 HashDoS 抵抗”。
+// 独立对抗审查（perf/ADVERSARIAL-253-REPORT.md P2-01）证明该结论不成立：
+//   * foldhash 0.1.5 自述 “minimally DoS-resistant”，**不声称** HashDoS 抵抗；
+//   * `fast::RandomState` 的全局种子来自 ASLR/时钟/堆指针，每实例种子来自栈指针 +
+//     线程计数器（foldhash `seed.rs`），**不是** OS CSPRNG；
+//   * 缓存键（qname + qtype）完全由外部报文控制 ⇒ 无证明的快速 hasher 不可接受。
+// H1 的实测边际只有 cycles/query −1.2%（0 规则）/ −1.8%（100k 规则），整体回退
+// SipHash（std `RandomState`）的代价可接受；A/R1/T1 优化全部保留。
+// **禁止**在缓存/遥测容器里重新引入非加密 hasher（见 s3fifo 的 hasher_policy 测试）。
+
 /// **[历史归因]** 两种缓存策略（S3-FIFO / LRU）共用的接口。语义逐一对应 Python `cache.py` 同名方法。
 ///
 /// 所有时间参数为 epoch 秒（浮点）。实现必须 `Send + Sync`，读端在 restore 期间

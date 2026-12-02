@@ -18,8 +18,16 @@
 #![recursion_limit = "512"]
 
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::path::PathBuf;
+// **2.3.5（P3-01）/ 2.3.6（P2-01…P3-09）**：启动备份的**创建即窄权限**
+// （`OpenOptionsExt::mode`）、fd 级 `fchmod`（`PermissionsExt`）、`nlink`/文件类型判定
+// （`MetadataExt`）、目录 flock（`libc`）。本产品只交付 Linux。
+use std::ffi::{OsStr, OsString};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use ebpdns_cache::DnsCache;
 
@@ -146,6 +154,12 @@ enum Cmd {
         /// 配置文件路径（缺省 `/etc/ebpdns/config.json`）。
         #[arg(short, long)]
         config: Option<PathBuf>,
+        /// **2.3.0（P3-04）**：跳过主机名 DNS 预检（只做字面量/IP/旧 host:port 判定）。
+        ///
+        /// 用于 DNS 临时故障或离线审计：避免 1.5s 预算带来的耗时抖动与随网络变化的
+        /// WARN；返回码语义不变（0 = 无错误，2 = 有错误）。
+        #[arg(long)]
+        offline: bool,
     },
     /// **2.1.18（修复项 1②）**：**只做加法**的配置迁移（补齐缺失键，写前备份）。
     ///
@@ -257,9 +271,9 @@ async fn async_main() {
     // **2.1.16（修复项 6）**：`check-config` 子命令 —— 离线校验，不启动任何监听。
     // 必须在 tracing/配置加载之外**先**处理：它只读文件、只做校验、按退出码汇报。
     // `--config` 允许写在子命令上（运维直觉）或根上（clap 传统位置），子命令优先。
-    if let Some(Cmd::CheckConfig { config }) = args.cmd.as_ref() {
+    if let Some(Cmd::CheckConfig { config, offline }) = args.cmd.as_ref() {
         let path = config.clone().or_else(|| args.config.clone());
-        std::process::exit(run_check_config(path.as_deref()));
+        std::process::exit(run_check_config(path.as_deref(), *offline));
     }
     // **2.1.18（修复项 1②）**：`migrate-config` 子命令 —— 只做加法的补齐 + 备份。
     // 同样在任何监听/日志初始化之前处理（它只读写文件 + 按退出码汇报）。
@@ -357,11 +371,26 @@ async fn async_main() {
              状态目录由 `--state-dir` 显式指定。配置文件修好后请去掉这两个开关。"
         );
     }
-    apply_cli_overrides(&mut cfg, &args);
+    // **2.3.4（P3-01）**：显式 CLI 覆盖同样是"本次启动对内存配置的改写"，state 首次提交会把它
+    // 写进 config.json ⇒ 必须纳入 `changed` 并参与写前备份（2.3.3 之前它发生在备份之前、
+    // 且不计入 changed，等于"覆盖会落盘但无备份"）。返回**真正改变了取值**的步骤。
+    let cli_steps = apply_cli_overrides(&mut cfg, &args);
+    // **2.3.2（P3-01）/ 2.3.3（P3-03）**：启动迁移/归一一旦发生，state 的首次提交会把结果
+    // 持久化到 config.json（2.3.1 的"不写盘"文案与实测不符）。因此在任何 state 提交之前
+    // 先做写前备份；2.3.3 起备份判据是 `changed`（与 `config_version` 解耦），
+    // 文件名 `config.json.bak.v{from|v4}-<ts>`。
+    // 备份路径必须与"实际加载的配置文件"一致：未显式 `--config` 时默认
+    // `/etc/ebpdns/config.json` 同样要备份（不能因为 `args.config=None` 就跳过）。
+    let startup_cfg_path = resolve_cfg_path(args.config.as_deref());
     // 2b) 配置迁移/补键：把 default_config() 作为底座合并进来，保证
     //     v1.9.162 契约里的全部顶层键都存在（老配置文件缺 circuit_fails /
     //     rule_local_file 等键时不再"看不见"），并注入规则/订阅独立文件路径。
-    migrate_cfg(&mut cfg, args.config.as_deref());
+    //     **2.3.4（P3-01）**：越界整数夹取也移入 `migrate_cfg`（见该函数），
+    //     保证"先备份、后改写"对夹取同样成立。
+    let mut startup_migration = migrate_cfg(&mut cfg, args.config.as_deref());
+    merge_cli_overrides(&mut startup_migration, cli_steps);
+    harden_startup_backup_permissions_or_warn(Some(&startup_cfg_path));
+    backup_config_before_startup_migration(Some(&startup_cfg_path), &startup_migration);
     // **2.1.29 通用规则**：历史版本移除的键（含内核态缓存）与拼写错误的键一样，都是
     // **未知顶层键** —— 启动时只 WARN 并忽略，不逐一点名、不改写配置文件。
     for k in unknown_top_level_keys(&cfg) {
@@ -378,14 +407,17 @@ async fn async_main() {
     //   * 拒绝启动会让一台**原本能正常服务**的机器因为一个越界键彻底下线（可用性优先）；
     //   * `apply_cfg` 本来就在读的时候夹取/忽略（静默）—— 那正是"启动接受、写路径拒绝"
     //     的根源；现在把**同一件事**显式化：夹取结果进内存（`/api/config` 立即回显新值），
-    //     并给出可归因的 WARN。磁盘文件保持原样，直到用户下一次保存时被写回合法值
-    //     （也可用 `ebpdns migrate-config` 主动规范化）。
-    clamp_out_of_range_config(&mut cfg);
+    //     并给出可归因的 WARN。
+    //
+    // **2.3.4（P3-01）**：夹取**不再是** `migrate_cfg` 之外的"无备份改写" —— 它已移入
+    // `migrate_cfg`，先按 `changed` 备份原文件，再由 state 首次提交把夹取结果写回磁盘；
+    // 日志文案已同步（不再声称"磁盘文件保持原样"）。这里不再单独调用。
 
     // ---- **2.1.22 阶段一：`state/` 启动序列**（**2.1.23 加固**）----
     //
-    // 位置：在 `migrate_cfg` / `clamp_out_of_range_config` **之后**（`state_dir` 与
-    // `state_persist` 这两个新键到这一步一定已补齐）、在 AppState 构造**之前**。
+    // 位置：在 `migrate_cfg`（含默认键补齐 / schema 迁移 / v4 归一 / 越界夹取）**之后**
+    // （`state_dir` 与 `state_persist` 这两个新键到这一步一定已补齐）、在 AppState
+    // 构造**之前**。
     //
     // 序列（顺序不可换）：
     //   resolve_state_dir_checked → StateStore::open(dir, 2) → acquire_state_lock()
@@ -470,9 +502,18 @@ async fn async_main() {
                 let reloaded = load_config(args.config.as_deref());
                 if reloaded.origin == ConfigOrigin::FileOk {
                     cfg = reloaded.cfg;
-                    apply_cli_overrides(&mut cfg, &args);
-                    migrate_cfg(&mut cfg, args.config.as_deref());
-                    clamp_out_of_range_config(&mut cfg);
+                    let recovered_cli_steps = apply_cli_overrides(&mut cfg, &args);
+                    // **2.3.2（P3-01）/ 2.3.3（P3-03）**：回退后重读的配置同样可能在本次
+                    // 启动被归一/迁移，备份必须先于后续任何 state 提交；判据 `changed`
+                    // 与版本解耦（同一份内容已备份则跳过，避免一次启动刷两份）。
+                    // **2.3.4（P3-01）**：夹取已并入 `migrate_cfg`；CLI 覆盖同样并入 changed。
+                    let mut recovered_migration = migrate_cfg(&mut cfg, args.config.as_deref());
+                    merge_cli_overrides(&mut recovered_migration, recovered_cli_steps);
+                    harden_startup_backup_permissions_or_warn(Some(&startup_cfg_path));
+                    backup_config_before_startup_migration(
+                        Some(&startup_cfg_path),
+                        &recovered_migration,
+                    );
                     tracing::warn!(
                         "state 已回退并恢复 live parts ⇒ 内存配置已按恢复后的 config.json 重新读取"
                     );
@@ -606,8 +647,30 @@ async fn async_main() {
         }
     }
 
+    // **2.3.1（P2-01）**：启动顺序**不可调换** —— 必须先把 `nat64_prefixes` 下发到
+    // 连接层判据（`ebpdns_upstream::is_non_global_ip` 依赖进程级 NAT64 表），**再**做
+    // 兼容扫描/建 overlay。2.3.0 的顺序相反：自定义前缀内的私网内嵌字面量（例如
+    // `2a00:64::a00:1` → 10.0.0.1）在扫描时仍被当成公网 ⇒ 不进入 overlay、也不告警；
+    // 前缀随后生效，连接层却拒绝该上游 ⇒ 查询静默 SERVFAIL。`check-config` 一直是
+    // "先下发前缀再扫描"，本轮把启动路径对齐到同一顺序（同源校验）。
+    //
+    // 失败必须 fail-closed：非法前缀已由 `validate_schema` 报错，这里兜底 exit 2。
+    if let Err(e) = apply_nat64_prefixes(&cfg) {
+        eprintln!("ERROR: {e}");
+        std::process::exit(2);
+    }
+    // **2.3.0（P2-01/P3-01/P3-05）/ 2.3.1（P3-01/P3-05）**：启动时扫描一次（DNS 在
+    // 启动期、**无锁**），只有「缺键 + 私网字面量 / 解析到私网的主机名」进入内存
+    // overlay；`cfg` 本身逐字节不变（订阅刷新 / PUT 写盘都不可能把它传播成 true）。
+    let compat_hits = scan_upstream_connection_compat(&cfg, Duration::from_millis(2_000), true);
+    log_compat_hits(&compat_hits);
+    let compat_overlay = build_compat_overlay(&compat_hits);
+    // **2.3.0（P3-02）**：下发受信反代（`api` 段启动期固定；非法项已被 schema 校验拒绝）。
+    ebpdns_server::api::set_trusted_proxies(ebpdns_server::state::trusted_proxies_of(&cfg));
+
     // 3-4) 构造 resolver 生产装配。
     let mut resolver_cfg = cfg_to_resolver(&cfg);
+    let _compat_applied = compat_overlay.apply(&mut resolver_cfg, &cfg);
     // F03：订阅拉取/规则重建的**唯一权威**是 `subscribe::spawn_updater`
     // （它按「本地规则 + 订阅展开」合并重建）。resolver 内置的 bg_loop 会用
     // 「仅订阅 + 硬编码 block」覆盖整个规则索引，使本地规则静默失效，故这里
@@ -833,6 +896,8 @@ async fn async_main() {
         let hook_state = state.clone();
         let hook_resolver = resolver_clone.clone();
         let hook_runtime = runtime_for_hook.clone();
+        // **2.3.0（P2-01/P3-01）**：启动期兼容 overlay 的快照；热重载复用它（不再做 DNS）。
+        let hook_overlay = compat_overlay.clone();
         // **2.1.16（功能 7）**：listen 热更新的投递端。`on_reload` 是同步闭包，
         // 只做"投递"；真正的 bind/替换/回滚由监督任务串行执行（见下方 `dns_slot`）。
         let hook_rebind = rebind_tx.clone();
@@ -849,7 +914,30 @@ async fn async_main() {
             }
             // 以上次生效配置为基线重建：未被 cfg 覆盖的键保持现状（不再回退硬编码默认值）。
             let base = hook_resolver.config().clone();
-            let rc = cfg_to_resolver_from(base, new_cfg);
+            // **2.3.0（P2-01/P3-01）/ 2.3.1（P2-01）**：热重载**不做任何 DNS**（避免在
+            // `state_txn` 临界区内停顿）：复用启动期 overlay + 本次的**仅字面量**扫描；
+            // 显式 `allow_private_ip=false` 永远不会被 overlay 覆盖（apply 会跳过显式键）。
+            //
+            // **顺序不可调换（P2-01）**：必须先把新 `nat64_prefixes` 下发到连接层判据，
+            // 再做扫描/overlay —— 否则"自定义 NAT64 前缀内的私网内嵌字面量"在扫描时
+            // 仍按公网判定，heat reload 新增/修改这类上游会漏掉兼容与 WARN。
+            // 非法值已被写路径 400；此处失败保留上一代判据（与 2.3.0 的错误处理一致）。
+            if let Err(e) = apply_nat64_prefixes(new_cfg) {
+                tracing::error!(err = %e, "NAT64 前缀热更新失败 ⇒ 保留上一代判据");
+            }
+            let mut overlay = hook_overlay.clone();
+            let reload_hits =
+                scan_upstream_connection_compat(new_cfg, Duration::from_millis(0), false);
+            log_compat_hits(&reload_hits);
+            overlay.merge(build_compat_overlay(&reload_hits));
+            let mut rc = cfg_to_resolver_from(base, new_cfg);
+            let overlay_applied = overlay.apply(&mut rc, new_cfg);
+            if overlay_applied > 0 {
+                tracing::debug!(
+                    compat_overlay = overlay_applied,
+                    "热重载应用内存兼容 overlay（不写盘）"
+                );
+            }
             // **2.2.0（能力 5）**：TLS 策略热更新 —— 换入新一代策略后，下一条需要
             // 新建 TLS 连接的查询自动用新 min-version / 根证书（已建立的连接不重建，
             // 与连接池既有语义一致）。策略非法时**保留上一代**并记 ERROR：
@@ -1162,7 +1250,9 @@ pub fn clamp_out_of_range_config(cfg: &mut Value) -> Vec<(String, u64, u64)> {
                 min = lo,
                 max = hi,
                 "**配置启动校验：`{}` = {} 超出允许区间 [{}, {}] → 已夹取为 {}**。\
-                 磁盘文件保持原样，下一次「应用配置」（或 `ebpdns migrate-config`）会写回合法值；\
+                 磁盘文件尚未被本步改动：启动流程会先按 `changed` 生成 \
+                 `config.json.bak.v{{from|v4}}-<ts>` 备份（失败则拒绝启动），随后由 state \
+                 首次提交把夹取结果写回 config.json（也可用 `ebpdns migrate-config` 手工完成并备份）；\
                  不夹取的话，控制台此后**任何**保存都会被 400 拒绝（整份提交）。",
                 k,
                 n,
@@ -1286,6 +1376,9 @@ fn default_config() -> Value {
             "host": "0.0.0.0",
             "port": 8353,
             "token": "",
+            // **2.3.0（P3-02）**：受信反代列表（空 = 不信任任何 X-Forwarded-For）。
+            // 仅当 TCP 对端在该列表内才采信 XFF（取最右侧非受信地址做限速来源键）。
+            "trusted_proxies": [],
         },
         "listen": {
             "udp": "0.0.0.0:53",
@@ -1361,6 +1454,9 @@ fn default_config() -> Value {
         "nxdomain_quorum": 2,
         // **2.2.6（P2-A2）**：混合负票处置策略（nodata | servfail，默认 nodata）。
         "negative_mixed_policy": "nodata",
+        // **2.3.0（P3-03）**：NAT64 前缀（仅 /96）—— 用于按内嵌 IPv4 判定 SSRF。
+        // 默认 well-known；自定义运营商/企业前缀在此追加（如 "2a00:64::/96"）。
+        "nat64_prefixes": ["64:ff9b::/96"],
         "circuit_fails": 3,
         "circuit_open_s": 30,
         // 2.1.8 优化项 5：连续打开按 min(open_s*2^(k-1), circuit_open_max_s) 指数退避。
@@ -1810,22 +1906,88 @@ fn default_config() -> Value {
     })
 }
 
+/// **2.3.3（P3-03）**：启动期归一/迁移的**统一结果** —— 写前备份的判据由它决定。
+///
+/// 2.3.2 的备份只看 `config_version < 4`，于是"已是 v4 但仍有 `host:port`" / "v4 缺默认
+/// 顶层键或 `api.trusted_proxies`" 这些**同样会在 state 首次提交时写盘**的变更没有备份。
+/// 2.3.3 起：任何启动期内存改写都记进 `changed`，备份只看 `changed`（与版本解耦）。
+#[derive(Debug, Default, Clone)]
+struct StartupMigration {
+    /// 启动读到的原始 `config_version`（备份名 `.bak.v{from}` 用它）。
+    from: u32,
+    /// 人类可读的迁移/归一步骤（日志与单测断言用）。
+    steps: Vec<String>,
+    /// 本次启动是否发生了 schema 版本迁移（`from < CURRENT_CONFIG_VERSION`）。
+    schema_migrated: bool,
+    /// 本次启动是否对内存配置做了**任何**改写（schema 迁移 / 默认顶层键补齐 /
+    /// `api.trusted_proxies` 补齐 / `host:port` 归一 / 运行期路径键注入 /
+    /// 越界整数夹取 / 显式 CLI 覆盖）。
+    changed: bool,
+    /// 本次补齐的缺失顶层键数。
+    added_top_level: usize,
+    /// 本次注入的运行期路径键数（`rule_local_file` / `rule_sub_file`）。
+    injected_path_keys: usize,
+    /// **2.3.4（P3-01）**：本次越界整数被夹取的键数（与 schema 迁移解耦）。
+    clamped: usize,
+    /// **2.3.4（P3-01）**：本次被显式 CLI 覆盖**且取值确实变化**的项数。
+    cli_overrides: usize,
+}
+
 /// 配置迁移：补齐 `default_config()` 里有而文件里缺的顶层键（缺失才补，不覆盖用户值），
 /// 并把 `rule_local_file` / `rule_sub_file` 注入为 config.json 同目录下的独立文件路径
 /// （对齐 v1.9.162 `config.py:134-145` 的运行时注入）。
-fn migrate_cfg(cfg: &mut Value, cfg_path: Option<&std::path::Path>) {
+///
+/// **2.3.3（P3-03）**：返回 [`StartupMigration`]（本次启动到底改了什么）—— 启动备份不再用
+/// `config_version` 当判据（那会漏掉 v4 残留形态），而是用返回值里的 `changed`。
+fn migrate_cfg(cfg: &mut Value, cfg_path: Option<&std::path::Path>) -> StartupMigration {
+    let mut report = StartupMigration::default();
     let defaults = default_config();
     if let (Some(dst), Some(src)) = (cfg.as_object_mut(), defaults.as_object()) {
         for (k, v) in src {
+            // **2.3.3（P3-03）**：`rules` 是 2.1.22 之前的**镜像键**（真源 =
+            // `state/rules.json`）。v3+ 的持久化写者会在提交时把它从 `config.json` 删除，
+            // 若在这里补回，每次启动都会"检测到变更"（补 rules）→ state 提交又删除 ⇒
+            // 永远偏移：既会重复生成备份，也让 `config.json` 形状在 82/83 键之间摆动。
+            // 与 `missing_default_keys` 的排除口径一致：`rules` 不参与启动补键。
+            if k == "rules" {
+                continue;
+            }
             // 只读段（api/listen/web_root）也补齐，便于控制台回显。
             if !dst.contains_key(k) {
                 dst.insert(k.clone(), v.clone());
+                report.added_top_level += 1;
             }
         }
     }
     let dir = cfg_path
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
+    // **2.4.1（P2-01/P2-02）**：注入值必须与消费侧（`rules_admin::resolve_rel_to_config` /
+    // `subscribe::subs_path`，F30）的解析口径一致，且**不丢路径字节**。
+    //
+    // * 2.4.0 直接注入 `dir.join(name)`：`--config sub/config.json`（相对路径）时得到**相对值**
+    //   `sub/rules_local.json`，消费侧又按 config.json 所在目录解析 ⇒ 实际
+    //   `sub/sub/rules_local.json`（镜像 / 订阅明细写到错误的嵌套目录，P2-02）；
+    // * 目录含非 UTF-8 字节时 `display()` 把非法字节换成 U+FFFD ⇒ 注入值指向不存在的目录
+    //   （订阅明细读写、旧二进制镜像全部落到错路径，P2-01）。
+    //
+    // 修法：能**无损**表示就注入绝对路径；否则（非 UTF-8 目录）注入**相对文件名**，
+    // 由消费侧按 config.json 所在目录解析（字节保真）。
+    let abs_dir = if dir.is_absolute() {
+        dir.clone()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&dir))
+            .unwrap_or_else(|_| dir.clone())
+    };
+    let abs_dir_utf8 = abs_dir.to_str().is_some();
+    if !abs_dir_utf8 {
+        tracing::warn!(
+            dir = %abs_dir.display(),
+            "配置目录不是 UTF-8：`rule_local_file` / `rule_sub_file` 注入为**相对文件名**\
+             （消费侧按 config.json 同目录解析，保留原始字节；JSON 无法承载非 UTF-8 绝对路径）"
+        );
+    }
     for (key, name) in [
         ("rule_local_file", "rules_local.json"),
         ("rule_sub_file", "rules_sub.json"),
@@ -1836,8 +1998,27 @@ fn migrate_cfg(cfg: &mut Value, cfg_path: Option<&std::path::Path>) {
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false);
         if !has {
-            cfg[key] = json!(dir.join(name).display().to_string());
+            let injected = if abs_dir_utf8 {
+                abs_dir
+                    .join(name)
+                    .to_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| name.to_string())
+            } else {
+                name.to_string()
+            };
+            cfg[key] = json!(injected);
+            report.injected_path_keys += 1;
         }
+    }
+    if report.added_top_level > 0 || report.injected_path_keys > 0 {
+        tracing::info!(
+            added_top_level = report.added_top_level,
+            injected_path_keys = report.injected_path_keys,
+            "启动补全配置：补齐 {} 个缺失顶层键、注入 {} 个运行期路径键（随 state 首次提交写盘）",
+            report.added_top_level,
+            report.injected_path_keys
+        );
     }
     // ---- **2.1.20（A-07 修复：`config.json.rules` 被静默忽略）** ----
     //
@@ -1863,6 +2044,1761 @@ fn migrate_cfg(cfg: &mut Value, cfg_path: Option<&std::path::Path>) {
     for s in &steps {
         tracing::info!(from = from, to = CURRENT_CONFIG_VERSION, "配置迁移: {s}");
     }
+    report.schema_migrated = from < CURRENT_CONFIG_VERSION;
+    // **2.3.4（P3-01）**：把"越界整数夹取"纳入同一次变更检测 —— 2.3.3 之前它在
+    // `migrate_cfg` 之后、备份之后执行，于是夹取结果会被 state 首次提交写盘却**没有备份**，
+    // 日志还写着"磁盘文件保持原样"（实测已改）。现在：夹取发生在备份**之前**，
+    // 只要夹取过就 `changed=true` ⇒ 先备份原文件再允许持久化。
+    let clamped = clamp_out_of_range_config(cfg);
+    report.clamped = clamped.len();
+    if report.clamped > 0 {
+        tracing::info!(
+            clamped = report.clamped,
+            "启动期夹取越界整数 {} 个 ⇒ 纳入 `changed`（写盘前先备份原文件）",
+            report.clamped
+        );
+    }
+    // **2.3.3（P3-03）**：`changed` 是写前备份的**唯一**判据 —— schema 迁移、默认键补齐、
+    // `api.trusted_proxies` 补齐、`host:port` 归一、运行期路径键注入、越界夹取，任一发生即算变更。
+    report.changed = report.schema_migrated
+        || report.added_top_level > 0
+        || report.injected_path_keys > 0
+        || !steps.is_empty()
+        || report.clamped > 0;
+    report.from = from;
+    report.steps = steps;
+    report
+}
+
+/// **2.3.4（P3-01）**：把显式 CLI 覆盖并入启动变更报告（`changed` / 计数 / 步骤）。
+///
+/// CLI 覆盖是**显式**操作，但 state 首次提交同样会把它写进 `config.json` ⇒ 与启动迁移
+/// 一样必须"先备份再写盘"。只有在取值**确实变化**时才计入（`apply_cli_overrides`
+/// 只在差异时返回步骤），否则每次带同样参数重启都会误报变更、重复备份。
+fn merge_cli_overrides(report: &mut StartupMigration, steps: Vec<String>) {
+    if steps.is_empty() {
+        return;
+    }
+    for s in &steps {
+        tracing::info!("启动 CLI 覆盖（随 state 首次提交写盘；写盘前已备份原文件）: {s}");
+    }
+    report.cli_overrides = steps.len();
+    report.changed = true;
+    report.steps.splice(0..0, steps);
+}
+
+/// **2.3.2（P3-01）/ 2.3.3（P3-03）**：启动自动迁移/归一的**写前备份** + 文案统一。
+///
+/// 2.3.1 的 WARN/README 写"本版本不会自动改写磁盘配置"，但实测启动后 state 的首次提交
+/// （`writer=subscribe:refresh`）会把**内存里的迁移结果**重写进 `config.json`（无 `.bak`）
+/// —— 文案与行为矛盾。2.3.2 选择统一为"**启动会持久化迁移，且写盘前先备份**"：
+///
+/// * 判据（**2.3.3 起与版本完全解耦**）：[`StartupMigration::changed`] —— 只要本次启动做了
+///   **任何**内存改写（schema 迁移、默认顶层键补齐、`api.trusted_proxies` 补齐、
+///   `host:port` 归一、运行期路径键注入）就备份；"已是 v4 但残留旧形态"同样覆盖；
+/// * 位置：在 `state/` 打开与任何写者启动**之前**调用 —— 保证备份一定早于 state 提交；
+/// * 命名：`config.json.bak.v{from|v4}-{unix_ts}`（`from < CURRENT_CONFIG_VERSION` 用原
+///   版本号，否则用 `v4`；与 `migrate-config` 的 `.bak.<ts>` 区分）；
+/// * **一次**：同一份待迁移内容已存在**逐字节相同**的备份 ⇒ 跳过（`state_persist=false`
+///   等"配置不会落盘"的重启场景不会每次启动都刷一份新备份）；
+/// * 失败：**fail-closed**（备份失败 ⇒ 拒绝启动），否则"持久化迁移但无备份"的承诺不成立。
+fn backup_config_before_startup_migration(cfg_path: Option<&Path>, report: &StartupMigration) {
+    if !report.changed {
+        return;
+    }
+    let Some(p) = cfg_path.filter(|p| p.is_file()) else {
+        // 首启（无配置文件）：迁移只写新文件，没有"原文件"可备份。
+        tracing::warn!(
+            from = report.from,
+            to = CURRENT_CONFIG_VERSION,
+            "启动检测到配置归一/迁移：无现有配置文件（首启），迁移结果会在首次 state 提交时写入新文件"
+        );
+        return;
+    };
+    let label = if report.schema_migrated {
+        format!("v{}", report.from)
+    } else {
+        "v4".to_string()
+    };
+    match find_identical_startup_backup(p, &label) {
+        Ok(Some(existing)) => {
+            tracing::info!(
+                from = report.from,
+                backup = %existing.display(),
+                "启动归一/迁移：已存在与当前配置**逐字节相同**的备份 ⇒ 跳过重复备份（一次迁移只备份一次）"
+            );
+            return;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            // **2.3.6（P2-04/P3-01）**：收窄只是尽力而为 —— 失败不得拒绝启动
+            // （否则 root-owned 备份 + 不可写目录会变成 systemd 2 s 级重启循环）。
+            tracing::warn!(
+                config = %p.display(),
+                error = %e,
+                "启动备份的权限校验/收窄失败：只 WARN，继续按“新建备份”路径处理"
+            );
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // **2.3.8（P3-05）**：基名里的配置名做有界派生（超长名也能建备份，且识别器认得）。
+    let bak_base = backup_bak_base(p, &label);
+    match create_unique_startup_backup(p, &bak_base, ts) {
+        Ok(bak) => {
+            tracing::warn!(
+                from = report.from,
+                to = CURRENT_CONFIG_VERSION,
+                changed = report.changed,
+                steps = report.steps.len(),
+                added_top_level = report.added_top_level,
+                injected_path_keys = report.injected_path_keys,
+                clamped = report.clamped,
+                cli_overrides = report.cli_overrides,
+                backup = %bak.display(),
+                "启动检测到配置归一/迁移：结果会在 state 首次提交（writer=subscribe:refresh）时\
+                 **持久化到 config.json**；写盘前已把原文件备份到 {}（`启动会持久化迁移并备份`）",
+                bak.display()
+            );
+        }
+        Err(e) => {
+            tracing::error!(
+                config = %p.display(),
+                base = %bak_base.display(),
+                error = %e,
+                "启动迁移的写前备份失败：拒绝启动，避免持久化迁移却无备份可回滚"
+            );
+            eprintln!(
+                "ERROR: 启动迁移备份失败（{} → {}-<ts>）：{e}\n\
+                 处理：① 修好配置目录写权限后重启；或 ② 先手工备份/运行 \
+                 `ebpdns migrate-config --config {} --state-dir <专用目录>` 完成持久化迁移",
+                p.display(),
+                bak_base.display(),
+                p.display()
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
+/// **2.3.4（P3-04）/ 2.3.5（P3-01）/ 2.3.6（P3-01）**：独占创建启动备份文件（`O_EXCL`），同秒冲突时追加序号重试。
+///
+/// 2.3.3 的文件名只到秒（`config.json.bak.{label}-{ts}`），同一秒内两次**内容不同**的启动
+/// 会 `fs::copy` 到同一个名字 ⇒ 后一份覆盖前一份，丢掉更早的可回滚点。现在：
+/// * `create_new(true)` 即 `O_EXCL` —— 只有内核保证"名字不曾存在"时才会成功，不会覆盖；
+/// * 冲突时依次尝试 `-{ts}-1`、`-{ts}-2`…（与纳秒/PID 方案相比不依赖时钟精度）；
+/// * 内容一次读出后写入新文件，**创建时就用窄权限**（`OpenOptionsExt::mode`，见
+///   [`startup_backup_mode`]）⇒ 不存在"先按默认 0644 建文件、写完再 chmod"的可读窗口；
+/// * `set_permissions` 失败 **fail-closed**（2.3.4 用 `let _` 吞掉 ⇒ 备份可能永久 0644）；
+/// * 写完 `sync_all` 后对**父目录** `fsync`（目录项落盘）。**2.3.6 起目录 fsync 失败只
+///   WARN**：目录项是否持久化只影响"崩溃后备份还在不在"，而 2.3.5 的 fail-closed 会在
+///   FUSE/NFS/只读配置目录上把"文件系统不支持"放大成 systemd 2 s 级重启风暴（可用性）。
+fn create_unique_startup_backup(src: &Path, bak_base: &Path, ts: u64) -> std::io::Result<PathBuf> {
+    let data = std::fs::read(src)?;
+    // 先算目标权限：读不到源文件权限 ⇒ 直接失败，绝不退回默认权限建文件。
+    let mode = startup_backup_mode(src)?;
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..1000u32 {
+        // **2.4.0（P2-01）**：按 `OsStr` 追加后缀（不再 `format!(&str)`）—— 目录部分与文件名
+        // 的原始字节都保持不变，非 UTF-8 路径不会再被 `display()` 的 U+FFFD 替换掉。
+        let mut os = bak_base.as_os_str().to_os_string();
+        if attempt == 0 {
+            os.push(format!("-{ts}"));
+        } else {
+            os.push(format!("-{ts}-{attempt}"));
+        }
+        let name = PathBuf::from(os);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&name)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                let written = f.write_all(&data).and_then(|_| f.sync_all());
+                if let Err(e) = written {
+                    drop(f);
+                    let _ = std::fs::remove_file(&name);
+                    return Err(e);
+                }
+                // **2.3.5（P3-01）**：umask 只会更窄；这里统一到目标权限（绝不宽于源/0640）。
+                // 任何一步失败都必须删除半成品并返回 Err —— 绝不留一份权限未知的 token 备份。
+                //
+                // **2.3.7（P3-03）**：chmod 走**仍打开着的 fd**（`File::set_permissions`），
+                // 不再先 close 再按路径 `set_permissions` —— 后者在 close 与 chmod 之间
+                // 可被换成符号链接，把权限改到目录外（2.3.6 的 TOCTOU）。
+                if let Err(e) = set_open_permissions(&f, mode) {
+                    drop(f);
+                    let _ = std::fs::remove_file(&name);
+                    return Err(e);
+                }
+                drop(f);
+                if let Err(e) = sync_parent_dir(&name) {
+                    tracing::warn!(
+                        backup = %name.display(),
+                        error = %e,
+                        "启动备份已写盘，但父目录 fsync 失败：崩溃后目录项可能丢失（只 WARN，继续启动；不制造重启循环）"
+                    );
+                }
+                return Ok(name);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "备份文件名冲突重试 1000 次仍失败",
+        )
+    }))
+}
+
+/// **2.3.5（P3-01）**：启动备份的目标权限 —— **不宽于源文件，且不宽于 `0640`**。
+///
+/// 备份内容包含 `api.token`，磁盘权限是唯一防线（2.3.4 用默认 0666&umask 创建，
+/// 通常得到 0644，且 `chmod` 失败被 `let _` 忽略）。规则：
+/// * 源 `0640` 及更宽（`0644` / `0666`…）⇒ 收窄到 `0640`（组只读，others 全禁）；
+/// * 源 `0600` / `0400` ⇒ owner `rw` 兜底（`0600`），不复制组/other 位；
+/// * 组写/组执行位一律不复制（备份不需要）。
+fn startup_backup_mode(src: &Path) -> std::io::Result<u32> {
+    let src_mode = std::fs::metadata(src)?.permissions().mode() & 0o777;
+    Ok((src_mode & 0o640) | 0o600)
+}
+
+/// **2.3.5（P3-01）/ 2.3.7（P3-03）**：把**已打开文件**的权限精确收到目标值。
+///
+/// 2.3.5 的 `set_permissions(path)` 在 `close` 之后按路径 chmod：配置目录若可被同 uid
+/// 的其它进程写，`close → chmod` 之间换入符号链接就会改到目录外（TOCTOU）。2.3.7 改为
+/// `File::set_permissions`（fd 级 `fchmod`），文件描述符绑定的是**我们刚创建的那个 inode**。
+/// 失败 = fail-closed（调用方删除半成品并返回 Err），**不得**忽略（2.3.4 的 `let _` 缺陷）。
+fn set_open_permissions(f: &std::fs::File, mode: u32) -> std::io::Result<()> {
+    #[cfg(test)]
+    if crate::test_hooks::fail_set_permissions() {
+        return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+    }
+    f.set_permissions(std::fs::Permissions::from_mode(mode))
+}
+
+/// **2.3.7（P3-02）**：按路径把权限改到 `mode`，但**不跟随符号链接**（fd 级 `fchmod`）。
+///
+/// 用于隔离文件收 0600：2.3.6 用 `std::fs::set_permissions(&dest)`，在 lstat 之后被换成
+/// 符号链接时会把权限改到链接目标上。这里 `O_NOFOLLOW` 打开 + `fstat` 必须是普通文件，
+/// 再 `fchmod`；符号链接/ FIFO / 设备一律返回错误（调用方只 WARN，目录 0700 兜底）。
+fn set_mode_no_follow(path: &Path, mode: u32) -> std::io::Result<()> {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let md = f.metadata()?;
+    if !md.file_type().is_file() {
+        return Err(std::io::Error::other(
+            "不是普通文件（符号链接/FIFO/设备/目录），拒绝按路径改权限",
+        ));
+    }
+    f.set_permissions(std::fs::Permissions::from_mode(mode))
+}
+
+/// **2.3.7（P3-02）**：按路径把**目录**权限改到 `mode`，不跟随符号链接（fd 级 `fchmod`）。
+///
+/// `O_DIRECTORY|O_NOFOLLOW` 保证打开的是真实目录而不是符号链接；`fstat` 再确认一次。
+fn set_dir_mode_no_follow(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(test)]
+    if crate::test_hooks::fail_dir_mode_no_follow() {
+        return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+    }
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)?;
+    let md = f.metadata()?;
+    if !md.file_type().is_dir() {
+        return Err(std::io::Error::other(
+            "不是目录（符号链接/普通文件），拒绝按路径改权限",
+        ));
+    }
+    f.set_permissions(std::fs::Permissions::from_mode(mode))
+}
+
+/// **2.3.5（P3-01）**：对目录本身 `fsync`（目录项落盘）。
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    let d = std::fs::File::open(dir)?;
+    d.sync_all()
+}
+
+/// **2.3.5（P3-01）/ 2.3.6（P3-01）**：对路径的**父目录** `fsync`（目录项落盘）。
+///
+/// 只对文件 `sync_all` 不代表目录项已落盘：崩溃后可能"state 已把迁移结果写进
+/// `config.json`，而备份目录项丢失"。
+///
+/// 失败策略（2.3.6）：
+/// * 目录 fsync **不受支持**（EINVAL=22 / ENOSYS=38 / ENOTSUP=EOPNOTSUPP=95）⇒ WARN 后继续；
+///   **2.3.5 的白名单里多了一个 45** —— 那是 macOS 的 ENOTSUP，在 Linux 上是已废弃的
+///   `EL2NSYNC`（目录 fsync 不会返回它），2.3.6 删除；
+/// * 其它错误（EACCES/EROFS…）⇒ 由调用方按**可用性策略** WARN 后继续（见
+///   [`sync_parent_dir_best_effort`]），**不得**因此拒绝启动。
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if crate::test_hooks::fail_dir_fsync() {
+        return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+    }
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "备份路径没有父目录（无法 fsync 目录项）",
+        )
+    })?;
+    // 纯文件名（--config config.json）时 parent() 是空路径，按当前目录 . 处理。
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    match sync_dir(parent) {
+        Ok(()) => Ok(()),
+        Err(e) if is_unsupported_dir_fsync(&e) => {
+            tracing::warn!(
+                parent = %parent.display(),
+                error = %e,
+                "目录 fsync 不受当前文件系统支持：跳过目录项持久化（备份文件内容已 sync）"
+            );
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// **2.3.6（P3-01）**：目录 fsync 失败=**只影响持久化**，绝不阻塞启动。
+///
+/// 返回 `true` = 已 fsync；`false` = 失败（已 WARN，调用方计入计数）。
+fn sync_parent_dir_best_effort(path: &Path) -> bool {
+    match sync_parent_dir(path) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "父目录 fsync 失败：已完成的 chmod/隔离在崩溃后可能未持久化（只 WARN，继续启动）"
+            );
+            false
+        }
+    }
+}
+
+/// **2.3.6（P3-01）**：目录 fsync 的"文件系统不支持"错误集合；这些错误不应拒绝启动。
+///
+/// Linux 映射：22=EINVAL、38=ENOSYS、95=ENOTSUP=EOPNOTSUPP。**不含 45**
+/// （macOS 的 ENOTSUP；Linux 上 45 是废弃的 EL2NSYNC，目录 fsync 不会返回）。
+fn is_unsupported_dir_fsync(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::ENOTSUP)
+    )
+}
+
+/// **2.3.7（P1-01）**：**当前配置文件**参与"同内容备份"判据时的防御性读取上限。
+///
+/// 2.3.6 把备份侧的 4 MiB 上限**同时**用在了当前配置上：配置 > 4 MiB（内联规则/大数组）
+/// 时 `find_identical_startup_backup` 恒返回 `None`，只要 `changed=true`（`state_persist=false`、
+/// 只读配置目录、CLI 覆盖…）每次启动都新增一份完整备份 —— 相对 2.3.5 的无上限读取是回归。
+/// 配置在 `load_config` 阶段本来就整份读入内存；这里只保留一个远高于任何合法配置的
+/// 防御性上限（64 MiB），超过它才跳过去重（见 README「风险」）。
+const STARTUP_CONFIG_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// **2.3.6（P2-01/P2-03/P2-04/P2-05/P3）**：一次启动清理的计数（用于 WARN 汇总，不再 exit）。
+#[derive(Debug, Default, Clone, Copy)]
+struct BackupHardenStats {
+    /// 成功就地收窄的份数。
+    hardened: usize,
+    /// 无法 chmod（root-owned/只读）但成功移入 0700 隔离目录的份数。
+    quarantined: usize,
+    /// 符号链接（不跟随）。
+    skipped_symlink: usize,
+    /// FIFO / 设备 / 目录（非普通文件）。
+    skipped_non_regular: usize,
+    /// 硬链接（`nlink > 1`，chmod 会穿透到目录外）。
+    skipped_hardlink: usize,
+    /// 收窄/隔离都失败（保留原状，继续启动）。
+    failed: usize,
+    /// 目录 fsync 失败次数。
+    fsync_failed: usize,
+    /// 因另一个实例持有清理锁而整体跳过的目录数。
+    busy: usize,
+    /// **2.3.8（P2-01）**：修复了"回退路径（`hard_link`+`unlink`）崩溃残留"的份数
+    /// （原路径与 `.backup-quarantine/` 内同 inode 的链接 ⇒ 完成迁移）。
+    repaired_moves: usize,
+    /// **2.3.8（P3-03）/ 2.3.9（P3-01）**：隔离目录最终权限不达 0700 ⇒ 拒绝移入（或拒绝
+    /// 据其完成 P2-01 的 move）的份数（不再制造"已隔离"的错觉）。
+    quarantine_insecure: usize,
+}
+
+impl BackupHardenStats {
+    /// 是否发生了任何需要告警的事情（用于决定是否打汇总 WARN）。
+    fn touched(&self) -> bool {
+        self.hardened
+            + self.quarantined
+            + self.skipped_symlink
+            + self.skipped_non_regular
+            + self.skipped_hardlink
+            + self.failed
+            + self.fsync_failed
+            + self.busy
+            + self.repaired_moves
+            + self.quarantine_insecure
+            > 0
+    }
+}
+
+/// **2.3.6（P2-03）/ 2.3.7（P3-01）**：判断 `candidate` 是否是**产品自己创建的启动备份名**
+/// （严格匹配）。
+///
+/// 2.3.5 只用前缀 `"{cfg}.bak."`，于是 `config.json.bak.evil` 这类用户文件也会被 chmod /
+/// 移走（P2-03）。2.3.6 只接受两种**产品实际写过**的形态：
+///
+/// 1. `{cfg}.bak.v<label>-<ts>` / `{cfg}.bak.v<label>-<ts>-<seq>` ——
+///    [`create_unique_startup_backup`]（label 形如 `v3` / `v4`，ts/seq 全数字）；
+/// 2. `{cfg}.bak.<ts>` —— `migrate-config` 子命令的写前备份（**纯数字，没有 `-<seq>`**）。
+///
+/// **2.3.7（P3-01）**：2.3.6 的第二种形态误用了 `is_timestamp_suffix`，把
+/// `config.json.bak.20240101-1` 这类**用户自建**备份也当成产品备份收窄/隔离；现在
+/// 只有纯 `<ts>` 才算产品。
+///
+/// 任意其它后缀（`.bak.evil`、`.bak.v4-abc`、`.bak.v4-1.bak`、`.bak.20240101-1`、
+/// `.bakx`…）一律**不碰**。
+///
+/// **2.3.8（P3-05/P3-09）**：
+/// * 同时接受**原配置名**与**有界派生名**（[`backup_cfg_name`]）两种前缀 ⇒ 超长名的旧备份
+///   仍会被清理，新备份一定认得回来；
+/// * `label` 上限放宽到 **10 位**（`u32` 的十进制最大位数）—— 与创建侧
+///   `format!("v{}", from)` 的实际取值域一致，避免"创建得出、识别不了"。
+fn is_product_startup_backup_name(cfg_name: &OsStr, candidate: &OsStr) -> bool {
+    let bounded = backup_cfg_name_os(cfg_name);
+    if is_product_startup_backup_name_with_base(&bounded, candidate) {
+        return true;
+    }
+    bounded.as_os_str() != cfg_name && is_product_startup_backup_name_with_base(cfg_name, candidate)
+}
+
+/// **2.4.2（P2-01）**：`OsStr` 口径的"有界派生名"。
+///
+/// UTF-8 名继续走 [`backup_cfg_name`]（字符边界安全，与 2.4.1 逐字节一致）；非 UTF-8 名走
+/// [`bounded_os_name`]（按字节截断 + FNV）。2.4.1 之前非 UTF-8 名在识别/去重/清理三处
+/// 都因 `to_str()` 失败被**整条跳过**。
+fn backup_cfg_name_os(name: &OsStr) -> OsString {
+    match name.to_str() {
+        Some(s) => OsString::from(backup_cfg_name(s)),
+        None => bounded_os_name(name),
+    }
+}
+
+fn is_product_startup_backup_name_with_base(base: &OsStr, candidate: &OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(rest) = candidate.as_bytes().strip_prefix(base.as_bytes()) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(b".bak.") else {
+        return false;
+    };
+    // 产品备份名的后缀一律是 ASCII（`v<label>-<ts>[-<seq>]` 或纯 `<ts>`）；含非 UTF-8 字节的
+    // 后缀不可能是产品创建的名字 ⇒ 继续严格拒绝（与 2.4.1 的匹配口径一致）。
+    let Ok(rest) = std::str::from_utf8(rest) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    match rest.strip_prefix('v') {
+        Some(v) => {
+            // v<label>-<ts>[-<seq>]
+            let Some((label, rest)) = split_ascii_digits(v) else {
+                return false;
+            };
+            if label.len() > 10 {
+                return false;
+            }
+            let Some(rest) = rest.strip_prefix('-') else {
+                return false;
+            };
+            is_timestamp_suffix(rest)
+        }
+        // migrate-config 的 `.bak.<ts>`：只有纯数字时间戳，**没有** `-<seq>`。
+        None => {
+            let Some((ts, rest)) = split_ascii_digits(rest) else {
+                return false;
+            };
+            ts.len() <= 20 && rest.is_empty()
+        }
+    }
+}
+
+/// `<ts>` 或 `<ts>-<seq>`（两者都是 1..=20 位 ASCII 数字）。
+fn is_timestamp_suffix(s: &str) -> bool {
+    let Some((ts, rest)) = split_ascii_digits(s) else {
+        return false;
+    };
+    if ts.len() > 20 {
+        return false;
+    }
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(seq) = rest.strip_prefix('-') else {
+        return false;
+    };
+    let Some((seq, rest)) = split_ascii_digits(seq) else {
+        return false;
+    };
+    seq.len() <= 20 && rest.is_empty()
+}
+
+/// 取开头的连续 ASCII 数字，返回 `(数字前缀, 余下部分)`；没有数字前缀 ⇒ `None`。
+fn split_ascii_digits(s: &str) -> Option<(&str, &str)> {
+    let n = s.bytes().take_while(u8::is_ascii_digit).count();
+    if n == 0 {
+        return None;
+    }
+    Some((&s[..n], &s[n..]))
+}
+
+/// **2.3.6（P2-05）/ 2.3.7（P1-01/P2-03）**：只把**普通文件**读进内存，且限制大小；
+/// 绝不打开 FIFO/设备/符号链接。
+///
+/// 2.3.5 的 `find_identical_startup_backup` 直接 `std::fs::read(p)`：目录里的 FIFO 会让
+/// 启动**永久挂起**（P2-05），指向 `/dev/zero` 的符号链接可无界读取。现在：
+/// * `O_NONBLOCK` ⇒ 即使路径在 stat 与 open 之间被换成 FIFO，open 也不会阻塞；
+/// * `O_NOFOLLOW`（备份侧）⇒ 不跟随符号链接；
+/// * open 之后用 `fstat` 判 `is_file()`（TOCTOU 安全）、按需 `nlink == 1`、大小 ≤ `max_bytes`；
+/// * 读取用 `take(上限+1)` 兜底，超限即放弃。
+///
+/// **2.3.7（P1-01/P2-03）**：2.3.6 把备份的 4 MiB/`nlink==1` 限制**也套在“当前配置文件”上**：
+/// * 配置 > 4 MiB ⇒ 去重恒失败，每次启动新增一份备份（相对 2.3.5 回归）；
+/// * 配置被硬链接（`nlink>1`，config 管理很常见）⇒ 同样失去去重。
+///
+/// 现在把上限与 `nlink` 判据变成**按调用点选择**：读配置时不看 `nlink`、用
+/// [`STARTUP_CONFIG_MAX_BYTES`]；读备份时按“当前配置长度自适应”并继续拒绝 `nlink>1`
+/// （硬链接备份会被 harden 跳过，不能当作可回滚点）。
+fn read_regular_bounded(
+    path: &Path,
+    nofollow: bool,
+    max_bytes: u64,
+    reject_multi_link: bool,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut flags = libc::O_NONBLOCK;
+    if nofollow {
+        flags |= libc::O_NOFOLLOW;
+    }
+    let f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let md = f.metadata()?;
+    if !md.file_type().is_file() || (reject_multi_link && md.nlink() > 1) || md.len() > max_bytes {
+        return Ok(None);
+    }
+    let mut buf = Vec::with_capacity(md.len() as usize);
+    let mut limited = f.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
+/// **2.3.6（P2-05/P3-03）**：按**文件描述符**收窄权限（`fchmod`），不跟随路径。
+#[derive(Debug)]
+enum NarrowError {
+    /// 系统调用失败（EPERM/EROFS/EACCES…）。
+    Io(std::io::Error),
+    /// 打开后 fstat 发现不是普通文件（FIFO/设备/目录）。
+    NotRegular,
+    /// `nlink > 1`：chmod 会穿透到同 inode 的其它路径（P3-03）。
+    HardLink,
+}
+
+impl NarrowError {
+    /// 稳定的可读文案（测试与日志共用）。
+    fn text(&self) -> String {
+        match self {
+            NarrowError::Io(e) => e.to_string(),
+            NarrowError::NotRegular => "不是普通文件（FIFO/设备/目录）".to_string(),
+            NarrowError::HardLink => "硬链接（nlink > 1）".to_string(),
+        }
+    }
+}
+
+/// 打开 `path`（不跟随符号链接、不阻塞）→ `fstat` 校验 → `fchmod` 到 `want`。
+///
+/// 用 fd 而不是 `std::fs::set_permissions(path)`：后者在 stat 与 chmod 之间被换成符号链接
+/// 时会把权限改到链接目标上（P3-03 的同一类 TOCTOU）。
+///
+/// **2.3.7（P2-01）**：不再按“4 MiB 上限”拒绝收窄 —— `fchmod` 不读内容，大小与权限
+/// 无关；2.3.6 的 `TooLarge` 让 > 4 MiB 的旧备份**永远保持 world-readable**（正是本项
+/// 要修的问题）。是否读取内容由调用方的 `read_regular_bounded` 单独把关。
+///
+/// **2.3.8（P2-01）**：`allow_multi_link` —— 仅当调用方**已证明**该 inode 的另一个链接就在
+/// 本服务的 `.backup-quarantine/` 里（回退路径 `hard_link`+`unlink` 的崩溃残留）时才置
+/// `true`：此时两个链接都属于我们，`fchmod` 不会穿透到"目录外别人的文件"。
+fn narrow_backup_permissions(
+    path: &Path,
+    want: u32,
+    allow_multi_link: bool,
+) -> Result<(), NarrowError> {
+    #[cfg(test)]
+    if let Some(errno) = crate::test_hooks::fail_set_permissions_errno() {
+        return Err(NarrowError::Io(std::io::Error::from_raw_os_error(errno)));
+    }
+    #[cfg(test)]
+    if crate::test_hooks::fail_set_permissions() {
+        return Err(NarrowError::Io(std::io::Error::from_raw_os_error(
+            libc::EPERM,
+        )));
+    }
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(NarrowError::Io)?;
+    let md = f.metadata().map_err(NarrowError::Io)?;
+    if !md.file_type().is_file() {
+        return Err(NarrowError::NotRegular);
+    }
+    if md.nlink() > 1 && !allow_multi_link {
+        return Err(NarrowError::HardLink);
+    }
+    f.set_permissions(std::fs::Permissions::from_mode(want))
+        .map_err(NarrowError::Io)
+}
+
+/// **2.3.6（P3-05）**：配置目录的并发清理锁（`flock(LOCK_EX|LOCK_NB)`）。
+enum HardenLock {
+    Held(std::fs::File),
+    /// 另一个实例正持有锁 ⇒ 本实例跳过清理（不阻塞启动）。
+    Busy,
+    /// 文件系统不支持/无法打开目录 ⇒ 无锁继续（单实例部署无影响）。
+    Unsupported(std::io::Error),
+}
+
+/// 对**配置目录本身**加独占、非阻塞 `flock`；句柄 drop 即释放。
+fn acquire_harden_lock(dir: &Path) -> HardenLock {
+    use std::os::unix::io::AsRawFd;
+    let f = match std::fs::File::open(dir) {
+        Ok(f) => f,
+        Err(e) => return HardenLock::Unsupported(e),
+    };
+    // SAFETY: `f` 在本函数返回前一直存活（Held 变体持有它）；flock 只读 fd，不产生别名。
+    let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return HardenLock::Held(f);
+    }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::EWOULDBLOCK) => HardenLock::Busy,
+        _ => HardenLock::Unsupported(e),
+    }
+}
+
+/// **2.3.6（P2-01）**：启动/热重载时**无条件**清理**全部严格匹配的产品旧备份**。
+///
+/// 2.3.5 的缺陷（P2-01）：只在 `report.changed` 时调用、只处理 `find_identical` 选中的
+/// **一份**同内容备份、只匹配 `v4`/`v3` 前缀，且旧 label / 无 changed 的机器上旧备份
+/// （常含 `api.token`，2.3.4 默认 0644）永远不被收窄。
+///
+/// 2.3.6 的口径：
+/// * **不看 changed / label / 内容**，每次启动（以及 state 回退后的重读路径）都扫描；
+/// * 只处理**严格匹配**的产品备份名（见 [`is_product_startup_backup_name`]）；
+/// * **全部**过宽文件逐份处理（同内容多份也都处理）；
+/// * 符号链接/硬链接/FIFO/设备/超限文件跳过并 WARN（P2-05/P3-03）；
+/// * root-owned（chmod EPERM）→ 尽力移入 `0700` 隔离目录；隔离不可行 ⇒ **保留原状 + WARN +
+///   计数**，服务继续启动（P2-04：绝不 exit 2 制造重启循环）；
+/// * chmod 后对父目录 `fsync`；失败只 WARN（P3-01）；
+/// * 整个目录的处理由 `flock` 串行化；拿不到锁说明另一实例在做 ⇒ 跳过（P3-05）。
+///
+/// 返回值只用于测试与汇总日志 —— 本函数**不会**返回致命错误。
+fn harden_startup_backup_permissions(cfg_path: Option<&Path>) -> BackupHardenStats {
+    let mut stats = BackupHardenStats::default();
+    let Some(cfg_path) = cfg_path else {
+        return stats;
+    };
+    // 目标目录集合：配置路径所在目录 + （若配置是符号链接）解析后的真实目录（P3-06）。
+    let mut targets: Vec<(PathBuf, OsString)> = Vec::new();
+    add_harden_target(&mut targets, cfg_path);
+    if let Ok(real) = std::fs::canonicalize(cfg_path) {
+        if real != cfg_path {
+            add_harden_target(&mut targets, &real);
+        }
+    }
+    for (dir, cfg_name) in targets {
+        harden_one_dir(&dir, &cfg_name, &mut stats);
+    }
+    if stats.touched() {
+        tracing::warn!(
+            hardened = stats.hardened,
+            quarantined = stats.quarantined,
+            skipped_symlink = stats.skipped_symlink,
+            skipped_non_regular = stats.skipped_non_regular,
+            skipped_hardlink = stats.skipped_hardlink,
+            failed = stats.failed,
+            fsync_failed = stats.fsync_failed,
+            busy = stats.busy,
+            repaired_moves = stats.repaired_moves,
+            quarantine_insecure = stats.quarantine_insecure,
+            "启动旧备份权限清理完成（严格匹配的产品备份全部纳入；失败只 WARN，不阻塞启动）"
+        );
+    }
+    stats
+}
+
+/// 记录一个 `(目录, 配置文件名)` 目标；目录取 `pwd -P` 语义并去重。
+///
+/// **2.4.2（P2-01）**：文件名按 `OsString`（**原始字节**）保存。2.3.8–2.4.1 在这里要求
+/// `to_str()`，非 UTF-8 文件名直接 return ⇒ 该目录的旧备份**整条不清理**（只留一条 WARN）：
+/// 含 token 且权限宽于 0640 的 `.bak.*` 会一直保持宽权限。
+fn add_harden_target(targets: &mut Vec<(PathBuf, OsString)>, cfg_path: &Path) {
+    let Some(name) = cfg_path.file_name() else {
+        return;
+    };
+    let dir = cfg_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let key = (dir, name.to_os_string());
+    if !targets.contains(&key) {
+        targets.push(key);
+    }
+}
+
+/// 单个目录的清理（见 [`harden_startup_backup_permissions`]）。
+fn harden_one_dir(dir: &Path, cfg_name: &OsStr, stats: &mut BackupHardenStats) {
+    if !dir.is_dir() {
+        // 首启：目录还不存在 ⇒ 没有旧备份可清理（不告警）。
+        return;
+    }
+    let cfg_path = dir.join(cfg_name);
+    let want = if cfg_path.is_file() {
+        match startup_backup_mode(&cfg_path) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(
+                    config = %cfg_path.display(),
+                    error = %e,
+                    "读不到配置文件权限：旧备份按 0640 收窄"
+                );
+                0o640
+            }
+        }
+    } else {
+        // 配置缺失/不是普通文件（P3-06）：仍扫描父目录，按 0640 收窄。
+        0o640
+    };
+    let _lock = match acquire_harden_lock(dir) {
+        HardenLock::Held(f) => Some(f),
+        HardenLock::Busy => {
+            stats.busy += 1;
+            tracing::warn!(
+                dir = %dir.display(),
+                "另一个实例正在清理启动备份：本实例跳过（不阻塞启动）"
+            );
+            return;
+        }
+        HardenLock::Unsupported(e) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                error = %e,
+                "无法对配置目录加锁：以无锁方式继续清理（单实例部署通常无影响）"
+            );
+            None
+        }
+    };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) => {
+            stats.failed += 1;
+            tracing::warn!(
+                dir = %dir.display(),
+                error = %e,
+                "配置目录不可读：跳过旧备份权限清理（备份可能仍过宽）；\
+                 建议目录 0750 且 owner=服务用户，或手工清理 config.json.bak.v*-*"
+            );
+            return;
+        }
+    };
+    // **2.3.9（P3-06）**：隔离目录**每个配置目录只扫描一次**（2.3.8 是每份 `nlink>1` 备份
+    // 都 `read_dir` 一遍；隔离目录只增不减 ⇒ O(备份数 × 目录项数)）。
+    //
+    // **2.4.0（P3-02）**：扫描前先尝试把已存在但权限宽于 0700 的隔离目录按 fd 收窄到 0700
+    // —— 与 `quarantine_startup_backup` 同口径。2.3.9 的修复路径只判"目录是否 0700"却从不
+    // 尝试收窄：服务自己拥有的 0755 目录会永远被判 insecure，崩溃残留只能就地收窄、无法
+    // 完成 move（残留两份链接 + 每次都打印"请 root chmod"）。收窄失败（root-owned/只读）
+    // ⇒ 索引仍判 insecure，按 P3-01 口径就地收窄，不删除原路径。
+    let qdir = dir.join(".backup-quarantine");
+    if let Ok(md) = std::fs::symlink_metadata(&qdir) {
+        if md.file_type().is_dir() && md.permissions().mode() & 0o077 != 0 {
+            if let Err(e) = set_dir_mode_no_follow(&qdir, 0o700) {
+                tracing::warn!(
+                    quarantine = %qdir.display(),
+                    error = %e,
+                    "隔离目录权限宽于 0700 且无法收窄：崩溃残留将就地收窄（不完成 move）"
+                );
+            }
+        }
+    }
+    let qidx = build_quarantine_index(dir);
+    let mut changed = false;
+    for entry in entries.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        if name == cfg_name || !is_product_startup_backup_name(cfg_name, name) {
+            continue;
+        }
+        if harden_one_backup(&path, want, stats, &qidx) {
+            changed = true;
+        }
+    }
+    if changed && !sync_parent_dir_best_effort(dir) {
+        stats.fsync_failed += 1;
+    }
+}
+
+/// **2.3.8（P2-01）/ 2.3.9（P3-01/P3-06）**：`.backup-quarantine/` 的**一次性**索引。
+///
+/// * 2.3.8 每遇到一份 `nlink>1` 备份就 `read_dir` 整个隔离目录（隔离目录只增不减 ⇒
+///   O(备份数 × 目录项数)）；2.3.9 每个配置目录只扫描一次（P3-06）。
+/// * 2.3.9 同时记录隔离目录**是否仍满足**"非符号链接 + 0700"：P3-03 已规定"不达标目录
+///   不得接收文件"，P2-01 的"完成被打断的 move"同样不得把**唯一**副本留在不达标目录里
+///   —— 否则日志里"目录 0700 保护"的说法与实测不符（P3-01）。
+struct QuarantineIndex {
+    /// 目录存在、是**真实目录**（非符号链接）⇒ 才允许据此完成 move。
+    usable: bool,
+    /// 目录权限已无组/其他位（0700 级）⇒ 才允许把副本留作唯一副本。
+    secure: bool,
+    /// `(dev, ino) -> 目录内第一条同 inode 的普通文件`。
+    by_inode: HashMap<(u64, u64), PathBuf>,
+}
+
+fn build_quarantine_index(dir: &Path) -> QuarantineIndex {
+    use std::os::unix::fs::MetadataExt;
+    let mut idx = QuarantineIndex {
+        usable: false,
+        secure: false,
+        by_inode: HashMap::new(),
+    };
+    let qdir = dir.join(".backup-quarantine");
+    let Ok(qmd) = std::fs::symlink_metadata(&qdir) else {
+        return idx;
+    };
+    if qmd.file_type().is_symlink() || !qmd.file_type().is_dir() {
+        return idx;
+    }
+    idx.usable = true;
+    idx.secure = qmd.permissions().mode() & 0o077 == 0;
+    let Ok(entries) = std::fs::read_dir(&qdir) else {
+        return idx;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let Ok(m) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if m.file_type().is_file() {
+            idx.by_inode
+                .entry((m.dev(), m.ino()))
+                .or_insert_with(|| entry.path());
+        }
+    }
+    idx
+}
+
+impl QuarantineIndex {
+    /// 该 inode 在隔离目录里的另一条链接（目录不可用时返回 `None`）。
+    fn link_for(&self, md: &std::fs::Metadata) -> Option<&Path> {
+        use std::os::unix::fs::MetadataExt;
+        if !self.usable {
+            return None;
+        }
+        self.by_inode
+            .get(&(md.dev(), md.ino()))
+            .map(PathBuf::as_path)
+    }
+}
+
+/// 处理单份旧备份；返回 `true` = 本次确实收窄或隔离了它（需要 fsync 目录）。
+fn harden_one_backup(
+    path: &Path,
+    want: u32,
+    stats: &mut BackupHardenStats,
+    qidx: &QuarantineIndex,
+) -> bool {
+    let md = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // 已被其它实例处理 ⇒ 视为完成（P3-05）。
+            return false;
+        }
+        Err(e) => {
+            stats.failed += 1;
+            tracing::warn!(backup = %path.display(), error = %e, "读不到旧备份元数据：跳过并继续启动");
+            return false;
+        }
+    };
+    if md.file_type().is_symlink() {
+        stats.skipped_symlink += 1;
+        tracing::warn!(
+            backup = %path.display(),
+            "旧备份是符号链接：跳过权限收窄（不修改链接目标）；请手工检查/删除"
+        );
+        return false;
+    }
+    if !md.file_type().is_file() {
+        stats.skipped_non_regular += 1;
+        tracing::warn!(
+            backup = %path.display(),
+            "旧备份不是普通文件（FIFO/设备/目录）：跳过且不读取内容；请手工检查/删除"
+        );
+        return false;
+    }
+    // **2.3.8（P2-01）/ 2.3.9（P3-01/P3-06）**：是否已确认"另一个链接就在本服务的隔离目录里"。
+    let mut repaired_multi_link = false;
+    if md.nlink() > 1 {
+        // `nlink==2` + 隔离目录内有同 inode 链接 = 回退路径（hard_link+unlink）在两步之间
+        // 崩溃留下的**我方**残留；其它形态（>2 个链接）仍按"用户硬链接"跳过（chmod 会穿透）。
+        let repair_link = if md.nlink() == 2 {
+            qidx.link_for(&md)
+        } else {
+            None
+        };
+        let Some(qlink) = repair_link else {
+            stats.skipped_hardlink += 1;
+            tracing::warn!(
+                backup = %path.display(),
+                nlink = md.nlink(),
+                "旧备份是硬链接：chmod 会穿透到同 inode 的其它路径，跳过（P3-03）；请手工检查"
+            );
+            return false;
+        };
+        // **2.3.9（P3-01）**：完成 move 的前提是隔离目录**仍**达标（P3-03 的不变式）——
+        // 不达标时把副本留作唯一副本会让日志里"0700 保护"变成假话；改为就地收窄两个链接。
+        if !qidx.secure {
+            stats.quarantine_insecure += 1;
+            repaired_multi_link = true;
+            tracing::warn!(
+                backup = %path.display(),
+                quarantine = %qlink.display(),
+                "回退路径崩溃残留：隔离目录已不再满足 0700（组/其他仍有权限）⇒ **不**完成 \
+                 move（不制造“已隔离”的错觉）；改为就地收窄两个链接；请 root chmod 0700 该目录"
+            );
+        } else {
+            match std::fs::remove_file(path) {
+                Ok(()) => {
+                    // **2.3.9（P3-01）**：与正常隔离路径同口径，副本尽力收到 0600（第二道防线）。
+                    // root-owned 文件由非 root 服务 chmod 会 EPERM ⇒ 只 WARN（仍有目录 0700）。
+                    if let Err(e) = set_mode_no_follow(qlink, 0o600) {
+                        tracing::warn!(
+                            quarantine = %qlink.display(),
+                            error = %e,
+                            "崩溃残留已修复（原路径已移出），但隔离副本无法置为 0600（owner 非\
+                             服务用户）；请手工 chmod 或删除（目录 0700 之外的第二道防线未生效）"
+                        );
+                    }
+                    stats.repaired_moves += 1;
+                    tracing::warn!(
+                        backup = %path.display(),
+                        nlink = md.nlink(),
+                        "发现回退路径（hard_link+unlink）的崩溃残留：已删除原路径、完成隔离；\
+                         只保留 `.backup-quarantine/` 内的副本（目录 0700 保护）"
+                    );
+                    return true;
+                }
+                Err(e) => {
+                    repaired_multi_link = true;
+                    tracing::warn!(
+                        backup = %path.display(),
+                        error = %e,
+                        "回退路径崩溃残留：原路径无法删除（目录不可写）⇒ 退而就地收窄权限\
+                         （两个链接都属于本服务，chmod 不会影响第三方文件）"
+                    );
+                }
+            }
+        }
+    }
+    // **2.3.7（P2-01）**：不再因“文件大于 4 MiB”跳过 —— fchmod 不读内容，大小与权限无关。
+    // 2.3.6 的 oversize 跳过会让 > 4 MiB 的旧备份（含 api.token）永远保持 world-readable。
+    let got = md.permissions().mode() & 0o777;
+    if got & !want == 0 {
+        return false;
+    }
+    tracing::warn!(
+        backup = %path.display(),
+        got = format!("{got:o}"),
+        want = format!("{want:o}"),
+        "旧启动备份权限宽于源文件/0640：收窄（备份可能含 API token）"
+    );
+    match narrow_backup_permissions(path, want, repaired_multi_link) {
+        Ok(()) => {
+            stats.hardened += 1;
+            true
+        }
+        Err(NarrowError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            // root-owned（服务用户无 CAP_FOWNER）⇒ 尽力移入 0700 隔离目录；
+            // 隔离也不可行时保留原状继续启动（P2-04：绝不 exit 2）。
+            match quarantine_startup_backup(path, stats) {
+                Ok(q) => {
+                    stats.quarantined += 1;
+                    tracing::warn!(
+                        backup = %path.display(),
+                        quarantine = %q.display(),
+                        "旧备份 chmod 被拒（owner 非服务用户）：已移入 0700 隔离目录；请手工清理"
+                    );
+                    true
+                }
+                Err(qe) => {
+                    stats.failed += 1;
+                    tracing::warn!(
+                        backup = %path.display(),
+                        chmod_error = %e,
+                        quarantine_error = %qe,
+                        "旧备份既不能收窄也不能隔离：**保留原状并继续启动**（可用性优先）；\
+                         请以 root 手工 `chmod 0640` 或删除该 config.json.bak.v*-*（内容可能含 api.token）"
+                    );
+                    false
+                }
+            }
+        }
+        Err(NarrowError::Io(e))
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EROFS) | Some(libc::ENOTSUP) | Some(libc::ENOSYS)
+            ) =>
+        {
+            stats.failed += 1;
+            tracing::warn!(
+                backup = %path.display(),
+                error = %e,
+                "只读/不支持 chmod 的文件系统：跳过收窄并继续启动（P3-09）；\
+                 若配置目录来自只读挂载，请确认该文件不会被更宽权限的进程读取"
+            );
+            false
+        }
+        Err(NarrowError::Io(e)) => {
+            stats.failed += 1;
+            tracing::warn!(
+                backup = %path.display(),
+                error = %e,
+                "旧备份权限收窄失败：保留原状并继续启动（可用性优先）；请手工 chmod/删除"
+            );
+            false
+        }
+        Err(NarrowError::NotRegular) => {
+            stats.skipped_non_regular += 1;
+            tracing::warn!(
+                backup = %path.display(),
+                "旧备份在打开时已不是普通文件（并发替换）：跳过（不读取内容）"
+            );
+            false
+        }
+        Err(NarrowError::HardLink) => {
+            stats.skipped_hardlink += 1;
+            tracing::warn!(
+                backup = %path.display(),
+                "旧备份在打开时是硬链接（nlink > 1）：跳过（P3-03）"
+            );
+            false
+        }
+    }
+}
+
+/// **2.3.5（P2-01）/ 2.3.6（P2-04/P3-02/P3-07）**：把服务用户无法 chmod 的过宽旧备份
+/// 原子移入配置目录下的 `.backup-quarantine/`（0700）。
+///
+/// **2.3.8（P3-02/P3-03）**：
+/// * 目录创建与另一实例/运维预建**竞态**时 `EEXIST` 不再当失败（重新校验类型后复用）；
+/// * 目录最终权限不达 0700（组/其他仍有权限）时**拒绝移入**并计数 —— 移进一个非 0700 的
+///   目录并不能提升保护强度，却会让日志/运维误以为"已隔离"。
+///
+/// **2.4.3（P3-03）**：隔离副本名按 **`OsStr` 原始字节**派生（[`quarantine_file_name_os`]）
+/// —— 非 UTF-8 名的 root-owned 宽备份在 chmod EPERM 时也能真正隔离（2.4.2 会因 `to_str()`
+/// 失败返回 `InvalidInput` 而原地保留）。
+fn quarantine_startup_backup(
+    backup: &Path,
+    stats: &mut BackupHardenStats,
+) -> std::io::Result<PathBuf> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    #[cfg(test)]
+    if crate::test_hooks::fail_quarantine() {
+        return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+    }
+    let dir = backup
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let qdir = dir.join(".backup-quarantine");
+    match std::fs::symlink_metadata(&qdir) {
+        Ok(md) => {
+            if md.file_type().is_symlink() || !md.file_type().is_dir() {
+                return Err(std::io::Error::other(
+                    "隔离路径 .backup-quarantine 已存在但不是普通目录（拒绝跟随符号链接）",
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // **2.3.8（P3-02）**：测试钩子 —— 在 `lstat(NotFound)` 与 `create` 之间**插进**
+            // 另一个实例的创建（真实竞态窗口），用来覆盖下面的 `EEXIST` 分支。
+            #[cfg(test)]
+            if crate::test_hooks::race_quarantine_dir() {
+                let _ = std::fs::DirBuilder::new().mode(0o700).create(&qdir);
+            }
+            match std::fs::DirBuilder::new().mode(0o700).create(&qdir) {
+                Ok(()) => {}
+                // **2.3.8（P3-02）**：`EEXIST` = 另一实例/运维刚建好 ⇒ 重新校验后复用。
+                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let md = std::fs::symlink_metadata(&qdir)?;
+                    if md.file_type().is_symlink() || !md.file_type().is_dir() {
+                        return Err(std::io::Error::other(
+                            "隔离路径 .backup-quarantine 刚被创建但不是普通目录（拒绝跟随符号链接）",
+                        ));
+                    }
+                }
+                Err(ce) => return Err(ce),
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    // 已存在目录也强制 0700。
+    //
+    // **2.3.7（P3-02）**：按 fd 收权限并校验目标确实是目录（`O_DIRECTORY|O_NOFOLLOW`）——
+    // 2.3.6 的 `set_permissions(path)` 在 lstat 之后被换成符号链接时会 chmod 链接目标。
+    //
+    // **2.3.8（P3-03）**：失败**不再无条件继续** —— 只有当目录的实际权限已无组/其他位
+    // （即已经具备 0700 级保护）时才继续；否则拒绝移入并计入 `quarantine_insecure`。
+    if let Err(e) = set_dir_mode_no_follow(&qdir, 0o700) {
+        let secured = std::fs::symlink_metadata(&qdir)
+            .map(|m| m.permissions().mode() & 0o077 == 0)
+            .unwrap_or(false);
+        if !secured {
+            stats.quarantine_insecure += 1;
+            return Err(std::io::Error::other(format!(
+                "隔离目录 {} 权限不达 0700（{e}）⇒ 拒绝移入：不制造“已隔离”的错觉；\
+                 请以 root `chmod 0700` 或删除含 token 的备份",
+                qdir.display()
+            )));
+        }
+        tracing::warn!(
+            quarantine = %qdir.display(),
+            error = %e,
+            "隔离目录无法置为 0700，但组/其他权限已为 0 ⇒ 继续隔离（内容是含 token 的备份）"
+        );
+    }
+    // **2.4.3（P3-03）**：文件名按 **`OsStr` 原始字节**派生 —— 不再要求 UTF-8。
+    // 2.4.2 及更早在这里 `to_str()` 失败就返回 `InvalidInput`（"旧备份路径没有合法文件名"），
+    // 于是非 UTF-8 名的 root-owned 宽备份在 chmod EPERM 时**既不收窄也不隔离**、原地保留
+    // —— 2.4.2 的 P2-01 只把"识别 / 去重 / 收窄"三段改成按字节，隔离这一段没闭环。
+    let Some(name) = backup.file_name() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "旧备份路径没有合法文件名",
+        ));
+    };
+    let safe = quarantine_file_name_os(name);
+    let ts = now_unix_secs();
+    let pid = std::process::id();
+    for attempt in 0..100u32 {
+        let suffix = if attempt == 0 {
+            String::new()
+        } else {
+            format!("-{attempt}")
+        };
+        // 目标名 = `{ts}-{pid}-` + 派生名 + 可选 `-{attempt}`（全部按**原始字节**拼接）。
+        let mut dest_name = format!("{ts}-{pid}-").into_bytes();
+        dest_name.extend_from_slice(safe.as_bytes());
+        dest_name.extend_from_slice(suffix.as_bytes());
+        let dest = qdir.join(OsString::from_vec(dest_name));
+        match move_no_replace(backup, &dest) {
+            Ok(()) => {
+                // P3-07：隔离文件本身也尽力 0600（目录 0700 之外的第二道防线）。
+                //
+                // **2.3.7（P3-02）**：用 `O_NOFOLLOW` + fd 级 fchmod（`set_mode_no_follow`），
+                // 不再按路径 `set_permissions`（2.3.6 会跟随符号链接改到目录外）。
+                if let Err(e) = set_mode_no_follow(&dest, 0o600) {
+                    tracing::warn!(
+                        quarantine = %dest.display(),
+                        error = %e,
+                        "隔离文件无法置为 0600（依赖目录 0700 保护）；请手工 chmod"
+                    );
+                }
+                if !sync_parent_dir_best_effort(dir) {
+                    tracing::warn!("隔离后配置目录 fsync 失败（rename 已完成）");
+                }
+                if let Err(e) = sync_dir(&qdir) {
+                    tracing::warn!(
+                        quarantine = %qdir.display(),
+                        error = %e,
+                        "隔离目录 fsync 失败（rename 已完成）"
+                    );
+                }
+                return Ok(dest);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "隔离文件名冲突重试 100 次仍失败",
+    ))
+}
+
+/// **2.3.8（P3-04）**：`migrate-config` 的写前备份 —— **独占创建**（`O_EXCL`，绝不覆盖同秒
+/// 既有备份）、**不跟随符号链接**（`O_NOFOLLOW`，避免写穿到链接目标）、创建即窄权限。
+///
+/// 2.3.7 及更早用 `std::fs::copy(&p, &bak)`：目标已存在 ⇒ 截断覆盖（同一秒跑两次
+/// `migrate-config` 会丢掉第一个回滚点）；目标是符号链接 ⇒ **写入链接目标**（root 运行时
+/// 可被诱导写任意文件）。现在：
+/// * `create_new(true)` ⇒ 名字已存在即 `EEXIST`，调用方 fail-closed 并提示重试；
+/// * `O_NOFOLLOW` ⇒ 符号链接同样 `EEXIST`，不写穿；
+/// * 权限直接按 [`startup_backup_mode`]（`(源 & 0640) | 0600`），不留"先宽后窄"窗口；
+/// * 任何一步失败都删除半成品（与启动备份同口径）。
+fn write_migrate_config_backup(src: &Path, bak: &Path) -> std::io::Result<()> {
+    // **2.3.9（P3-05）**：流式复制（`io::copy`），不再把整份配置**又**读进内存一遍。
+    // 2.3.8 的 `fs::read` 让 peak RSS ≈ 配置大小 × 2~3（`migrate-config` 调用本函数前已把
+    // 内容读成 String + Value），大配置下有 OOM 风险；2.3.7 及更早的 `fs::copy` 是流式的。
+    let mode = startup_backup_mode(src).unwrap_or(0o600);
+    let mut input = std::fs::File::open(src)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(mode)
+        .open(bak)?;
+    let written = std::io::copy(&mut input, &mut f).and_then(|_| f.sync_all());
+    if let Err(e) = written {
+        drop(f);
+        let _ = std::fs::remove_file(bak);
+        return Err(e);
+    }
+    if let Err(e) = set_open_permissions(&f, mode) {
+        drop(f);
+        let _ = std::fs::remove_file(bak);
+        return Err(e);
+    }
+    drop(f);
+    if let Err(e) = sync_parent_dir(bak) {
+        tracing::warn!(
+            backup = %bak.display(),
+            error = %e,
+            "migrate-config 备份已写盘，但父目录 fsync 失败：崩溃后目录项可能丢失（只 WARN）"
+        );
+    }
+    Ok(())
+}
+
+/// **2.3.6（P3-02）/ 2.3.7（P2-02/P3-04）**：**不覆盖**地把 `src` 移到 `dest`。
+///
+/// Unix `rename(2)` 对已存在目标是**原子替换**（不会返回 EEXIST），2.3.5 的
+/// `AlreadyExists => continue` 分支是死代码，同秒/同 PID 重名会静默覆盖旧隔离文件。
+///
+/// **2.3.7（P2-02）**：2.3.6 用 `hard_link` + `remove_file` 模拟 move —— 两者之间不是原子
+/// 的：若进程在 `link` 之后、`unlink` 之前崩溃，**原备份路径会留下 nlink=2 的同 inode**；
+/// 下次启动 hardening 按 P3-03 把 `nlink>1` 一律当硬链接跳过 ⇒ 含 token 的宽权限备份
+/// 永久不再被收窄。现在优先用 Linux `renameat2(RENAME_NOREPLACE)`：内核保证
+/// “要么原子改名、要么 EEXIST”，没有中间态。仅当文件系统/内核不支持时退回
+/// `hard_link` + `unlink`（再退回 `O_EXCL` 占位 + `rename`）。
+fn move_no_replace(src: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(test)]
+        if crate::test_hooks::force_move_fallback() {
+            return move_no_replace_fallback(src, dest);
+        }
+        match rename_noreplace(src, dest) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+            Err(e) if is_noreplace_unsupported(&e) => { /* 退回 hard_link 路径 */ }
+            Err(e) => return Err(e),
+        }
+    }
+    move_no_replace_fallback(src, dest)
+}
+
+/// Linux `renameat2(..., RENAME_NOREPLACE)`；用 `syscall` 而不是 libc 的 `renameat2` 符号，
+/// 避免不同 libc（glibc/musl）导出差异。
+#[cfg(target_os = "linux")]
+fn rename_noreplace(src: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    fn cstr(p: &Path) -> std::io::Result<std::ffi::CString> {
+        std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "路径包含 NUL 字节，无法 renameat2",
+            )
+        })
+    }
+    let s = cstr(src)?;
+    let d = cstr(dest)?;
+    // RENAME_NOREPLACE = 1（linux/fs.h）；libc 各版本常量导出不一致，故本地定义。
+    const RENAME_NOREPLACE: libc::c_uint = 1;
+    // SAFETY: 两个 CString 在调用期间存活；AT_FDCWD 表示按当前工作目录解释相对路径
+    // （绝对路径不受影响）；系统调用只读两个路径指针。
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            s.as_ptr(),
+            libc::AT_FDCWD,
+            d.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// `renameat2(RENAME_NOREPLACE)` 不可用的 errno（旧内核 / 不支持该 flag 的 FS）。
+#[cfg(target_os = "linux")]
+fn is_noreplace_unsupported(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP)
+    )
+}
+
+/// `renameat2` 不可用时的兼容实现：`hard_link`（目标存在 ⇒ EEXIST，天然不覆盖）再删源；
+/// 文件系统不支持硬链接时 `O_EXCL` 占位 + `rename` 覆盖自己的占位。
+fn move_no_replace_fallback(src: &Path, dest: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(src, dest) {
+        Ok(()) => match std::fs::remove_file(src) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(dest);
+                Err(e)
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EPERM)
+                    | Some(libc::EOPNOTSUPP)
+                    | Some(libc::ENOSYS)
+                    | Some(libc::EXDEV)
+                    | Some(libc::EMLINK)
+            ) =>
+        {
+            move_via_placeholder(src, dest)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// `O_EXCL` 占位 + `rename`（占位名由内核保证唯一）；**rename 失败必须清掉占位**，
+/// 否则 0700 隔离目录里留下 0 字节垃圾（2.3.6 的 P3-04）。
+fn move_via_placeholder(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let placeholder = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dest)?;
+    drop(placeholder);
+    #[cfg(test)]
+    if crate::test_hooks::fail_placeholder_rename() {
+        let _ = std::fs::remove_file(dest);
+        return Err(std::io::Error::from_raw_os_error(libc::EIO));
+    }
+    match std::fs::rename(src, dest) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(dest);
+            Err(e)
+        }
+    }
+}
+
+/// **2.4.3（P3-03）**：隔离副本名的字节上限（留足 `{ts}-{pid}-` 与 `-{attempt}` 的空间）。
+const QUARANTINE_NAME_MAX: usize = 160;
+/// 截断后保留的前缀字节数（16 hex + `-` = 17 留给哈希）。
+const QUARANTINE_NAME_CUT: usize = 96;
+
+/// **2.3.6（P3-02）**：隔离文件名超过 `NAME_MAX`（255）时截断 + 稳定哈希，避免
+/// `ENAMETOOLONG` 让启动失败。留足 `{ts}-{pid}-` 与 `-{attempt}` 的空间。
+///
+/// **2.4.3（P3-03）**：上限/截断点提为常量，供 `OsStr` 口径的
+/// [`quarantine_file_name_os`] 复用；UTF-8 名的派生结果与 2.4.2 **逐字节一致**。
+fn quarantine_file_name(name: &str) -> String {
+    if name.len() <= QUARANTINE_NAME_MAX {
+        return name.to_string();
+    }
+    let mut cut = QUARANTINE_NAME_CUT.min(name.len());
+    while cut > 0 && !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}-{:016x}", &name[..cut], fnv1a64(name))
+}
+
+/// **2.4.3（P3-03）**：隔离副本名的 **`OsStr`** 口径 —— UTF-8 名继续走
+/// [`quarantine_file_name`]（字符边界安全，**与 2.4.2 逐字节一致**）；非 UTF-8 名按
+/// **原始字节**截断 + FNV（与 [`bounded_os_name`] 同族的按字节派生：保留非法字节，
+/// 不把它们替换成 U+FFFD，也不要求后缀是 UTF-8）。
+fn quarantine_file_name_os(name: &OsStr) -> OsString {
+    match name.to_str() {
+        Some(s) => OsString::from(quarantine_file_name(s)),
+        None => {
+            use std::os::unix::ffi::{OsStrExt, OsStringExt};
+            let bytes = name.as_bytes();
+            if bytes.len() <= QUARANTINE_NAME_MAX {
+                return name.to_os_string();
+            }
+            let mut out = bytes[..QUARANTINE_NAME_CUT].to_vec();
+            out.extend_from_slice(format!("-{:016x}", fnv1a64_bytes(bytes)).as_bytes());
+            OsString::from_vec(out)
+        }
+    }
+}
+
+/// 稳定的 64 位 FNV-1a（不依赖 `DefaultHasher` 的实现细节/随机种子）。
+fn fnv1a64(s: &str) -> u64 {
+    fnv1a64_bytes(s.as_bytes())
+}
+
+/// 同上，但输入是**原始字节**（非 UTF-8 文件名的有界派生用；2.4.0/P3-01）。
+fn fnv1a64_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Linux 单个文件名的字节上限（`NAME_MAX`）；超长会让 `open(O_CLOEXEC|O_EXCL)` 返回
+/// `ENAMETOOLONG`。
+const NAME_MAX_BYTES: usize = 255;
+
+/// **2.3.8（P3-05）**：备份基名里"配置文件名"部分允许的最大长度。
+///
+/// 最终名字 = `<派生名>.bak.<label>-<ts>[-<seq>]`；最坏后缀 = `.bak.`(5) + `v4`(2) +
+/// `-`(1) + ts(10 位真实值) + `-999`(4) = 22 ⇒ 派生名 ≤ 233。派生名自身 =
+/// 截断前缀 + `-` + 16 hex ⇒ 前缀长度 = 233 - 17 = 216。
+const BACKUP_CFG_NAME_MAX: usize = 233;
+
+/// **2.3.8（P3-05）**：备份名里的配置名**有界派生** —— 超长时截断 + 稳定哈希。
+///
+/// 动机：`quarantine_file_name` 早就对**隔离副本名**做了截断（2.3.6），但**启动备份名**
+/// 没有；配置文件名 ≥ ~238 B 时，`changed=true` 的启动会因 `ENAMETOOLONG` 直接 exit(2)。
+///
+/// 兼容性：识别侧（[`is_product_startup_backup_name`]、[`find_identical_startup_backup`]）
+/// **同时**接受原名字与派生名字，因此 2.3.7 及更早创建的长名备份仍然会被收窄；新备份一律
+/// 用派生名字创建，保证"创建得出来、也一定认得回来"（P3-09 的不变式）。
+fn backup_cfg_name(cfg_name: &str) -> String {
+    if cfg_name.len() <= BACKUP_CFG_NAME_MAX {
+        return cfg_name.to_string();
+    }
+    let mut cut = BACKUP_CFG_NAME_MAX - 17; // 16 hex + '-'
+    while cut > 0 && !cfg_name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}-{:016x}", &cfg_name[..cut], fnv1a64(cfg_name))
+}
+
+/// **2.4.0（P3-01）**：**非 UTF-8** 文件名的"按字节"有界派生（不要求 UTF-8）。
+///
+/// 2.3.9 的 [`bounded_cfg_path`] 对非 UTF-8 名字原样返回，随后所有"生成新文件名"的地方都
+/// 用 `Path::display()` 拼字符串：非 UTF-8 字节被替换成 U+FFFD ⇒ 派生出的路径**不再指向原
+/// 目录**（父目录名被替换 ⇒ 备份写到不存在的路径 ⇒ 启动 `exit(2)`，且恢复指引
+/// `migrate-config` 同样 ENOENT）；长名也不受 `NAME_MAX` 约束（`ENAMETOOLONG`）。
+/// 这里保留原始字节（文件名允许任意字节），只做"截断 + 稳定哈希"。
+fn bounded_os_name(name: &OsStr) -> OsString {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let bytes = name.as_bytes();
+    if bytes.len() <= BACKUP_CFG_NAME_MAX {
+        return name.to_os_string();
+    }
+    let cut = BACKUP_CFG_NAME_MAX - 17;
+    let mut out = bytes[..cut].to_vec();
+    out.extend_from_slice(format!("-{:016x}", fnv1a64_bytes(bytes)).as_bytes());
+    OsString::from_vec(out)
+}
+
+/// 由配置路径派生备份基名（含目录，**原始字节**），并断言"基名 + 最坏后缀 ≤ NAME_MAX"。
+fn backup_bak_base(p: &Path, label: &str) -> PathBuf {
+    let base = bounded_cfg_path(p);
+    let mut name = base
+        .file_name()
+        .map(OsStr::to_os_string)
+        .unwrap_or_default();
+    name.push(format!(".bak.{label}"));
+    let bak = base.with_file_name(name);
+    if let Some(n) = bak.file_name() {
+        debug_assert!(
+            file_name_len(&bak) + "-0000000000-999".len() <= NAME_MAX_BYTES,
+            "备份基名过长：{}（{} B）",
+            n.to_string_lossy(),
+            file_name_len(&bak)
+        );
+    }
+    bak
+}
+
+/// **2.3.9（P2-01）/ 2.4.0（P2-01/P3-01）**：配置路径的"有界派生"版本 —— 只用于在**同目录**
+/// 生成新文件名；**目录部分与文件名的原始字节都保持不变**（2.3.9 用 `display()` 拼串，
+/// 非 UTF-8 路径会被替换成 U+FFFD）。
+///
+/// 2.3.8 的 [`backup_cfg_name`] 只被启动备份路径（[`backup_bak_base`]）使用；`migrate-config`
+/// 的写前备份与临时文件仍用 `{config}.bak.<ts>` / `{config}.tmp.<pid>`，配置名 ≥ ~245 B 时
+/// 直接 `ENAMETOOLONG` —— 而启动备份失败时给出的恢复指引正是"改用 `migrate-config`"。
+fn bounded_cfg_path(p: &Path) -> PathBuf {
+    let Some(name) = p.file_name() else {
+        return p.to_path_buf();
+    };
+    match name.to_str() {
+        Some(n) => p.with_file_name(backup_cfg_name(n)),
+        // **2.4.0（P3-01）**：非 UTF-8 名字按字节有界派生（保留原始字节）。
+        None => p.with_file_name(bounded_os_name(name)),
+    }
+}
+
+/// **2.3.9（P2-01）/ 2.4.0（P3-01）**：`migrate-config` 的写前备份路径（与启动备份共用同一
+/// 有界派生名，且 `.bak.<ts>` 形态本就被 [`is_product_startup_backup_name`] 认作产品备份
+/// ⇒ 下次启动会照常收窄）。后缀按 `OsStr` 追加，保留目录的原始字节。
+fn migrate_config_backup_path(p: &Path, ts: u64) -> PathBuf {
+    let mut os = bounded_cfg_path(p).into_os_string();
+    os.push(format!(".bak.{ts}"));
+    let bak = PathBuf::from(os);
+    debug_assert!(file_name_len(&bak) <= NAME_MAX_BYTES);
+    bak
+}
+
+/// **2.3.9（P2-01）/ 2.4.0（P3-01）**：`migrate-config` 的临时文件路径（同样有界派生：
+/// `{config}.tmp.<pid>` 对长配置名同样会在 `rename` 之前 `ENAMETOOLONG`）。
+fn migrate_config_tmp_path(p: &Path) -> PathBuf {
+    let mut os = bounded_cfg_path(p).into_os_string();
+    os.push(format!(".tmp.{}", std::process::id()));
+    let tmp = PathBuf::from(os);
+    debug_assert!(file_name_len(&tmp) <= NAME_MAX_BYTES);
+    tmp
+}
+
+/// 文件名的字节长度（Unix：`OsStr` 的原始字节；没有文件名 ⇒ 0）。
+fn file_name_len(p: &Path) -> usize {
+    use std::os::unix::ffi::OsStrExt;
+    p.file_name().map(|n| n.as_bytes().len()).unwrap_or(0)
+}
+
+/// 当前 Unix 秒（取不到时 0）。
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// **2.3.5（P2-01）/ 2.3.6（P2-04）**：harden 的启动入口。
+///
+/// 2.3.5 在清理失败时 `exit(2)`；在"配置目录不可写 + root-owned 宽备份"的机器上会变成
+/// systemd 每 2 s 重启一次的循环（P2-04）。2.3.6 起清理**永不影响启动**：失败已在
+/// [`harden_startup_backup_permissions`] 内部逐项 WARN + 计数。
+fn harden_startup_backup_permissions_or_warn(cfg_path: Option<&Path>) {
+    let _stats = harden_startup_backup_permissions(cfg_path);
+}
+/// **2.3.6（P3-01）**：进程内测试钩子（`#[cfg(test)]`）。用 thread-local 而非全局静态，
+/// 避免 `cargo test` 的并行用例互相污染（每个测试跑在独立线程上）。
+#[cfg(test)]
+mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAIL_SET_PERMISSIONS: Cell<bool> = const { Cell::new(false) };
+        static FAIL_SET_PERMISSIONS_ERRNO: Cell<i32> = const { Cell::new(0) };
+        static FAIL_DIR_FSYNC: Cell<bool> = const { Cell::new(false) };
+        static FAIL_QUARANTINE: Cell<bool> = const { Cell::new(false) };
+        static FORCE_MOVE_FALLBACK: Cell<bool> = const { Cell::new(false) };
+        static FAIL_PLACEHOLDER_RENAME: Cell<bool> = const { Cell::new(false) };
+        /// **2.3.8（P3-03）**：模拟"隔离目录无法置为 0700"（root-owned 目录 / 只读挂载）。
+        static FAIL_DIR_MODE_NOFOLLOW: Cell<bool> = const { Cell::new(false) };
+        /// **2.3.8（P3-02）**：模拟"隔离目录在 lstat 与 create 之间被另一实例创建"的竞态。
+        static RACE_QUARANTINE_DIR: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn fail_set_permissions() -> bool {
+        FAIL_SET_PERMISSIONS.with(Cell::get)
+    }
+
+    pub(super) fn fail_set_permissions_errno() -> Option<i32> {
+        let v = FAIL_SET_PERMISSIONS_ERRNO.with(Cell::get);
+        (v != 0).then_some(v)
+    }
+
+    pub(super) fn fail_dir_fsync() -> bool {
+        FAIL_DIR_FSYNC.with(Cell::get)
+    }
+
+    pub(super) fn fail_quarantine() -> bool {
+        FAIL_QUARANTINE.with(Cell::get)
+    }
+
+    pub(super) fn force_move_fallback() -> bool {
+        FORCE_MOVE_FALLBACK.with(Cell::get)
+    }
+
+    pub(super) fn fail_placeholder_rename() -> bool {
+        FAIL_PLACEHOLDER_RENAME.with(Cell::get)
+    }
+
+    pub(super) fn fail_dir_mode_no_follow() -> bool {
+        FAIL_DIR_MODE_NOFOLLOW.with(Cell::get)
+    }
+
+    pub(super) fn race_quarantine_dir() -> bool {
+        RACE_QUARANTINE_DIR.with(Cell::get)
+    }
+
+    pub(super) fn set_fail_set_permissions(on: bool) {
+        FAIL_SET_PERMISSIONS.with(|c| c.set(on));
+    }
+
+    pub(super) fn set_fail_set_permissions_errno(errno: i32) {
+        FAIL_SET_PERMISSIONS_ERRNO.with(|c| c.set(errno));
+    }
+
+    pub(super) fn set_fail_dir_fsync(on: bool) {
+        FAIL_DIR_FSYNC.with(|c| c.set(on));
+    }
+
+    pub(super) fn set_fail_quarantine(on: bool) {
+        FAIL_QUARANTINE.with(|c| c.set(on));
+    }
+
+    pub(super) fn set_force_move_fallback(on: bool) {
+        FORCE_MOVE_FALLBACK.with(|c| c.set(on));
+    }
+
+    pub(super) fn set_fail_placeholder_rename(on: bool) {
+        FAIL_PLACEHOLDER_RENAME.with(|c| c.set(on));
+    }
+
+    pub(super) fn set_fail_dir_mode_no_follow(on: bool) {
+        FAIL_DIR_MODE_NOFOLLOW.with(|c| c.set(on));
+    }
+
+    pub(super) fn set_race_quarantine_dir(on: bool) {
+        RACE_QUARANTINE_DIR.with(|c| c.set(on));
+    }
+}
+
+/// 找一份与 `cfg_path` **当前字节**完全相同的 `config.json.bak.{label}-<ts>[-<seq>]`。
+///
+/// 用于"同一迁移只备份一次"的幂等判据（**2.3.3 / P3-03**）：`state_persist=false` 时
+/// 启动归一结果不会写回 `config.json`，每次启动都会再次检测到同样的变更；若每次都新建
+/// 备份，`.bak` 会随重启次数无限增长。内容相同 ⇒ 已有可回滚点 ⇒ 跳过。
+///
+/// **2.3.6（P2-05/P3-03）/ 2.3.7（P1-01/P2-03）**：只读普通文件（`O_NONBLOCK` + `fstat`），
+/// 以及**按当前配置长度自适应**的上限，不碰 FIFO/设备/符号链接/硬链接；命中多份相同内容时
+/// **全部**校验并收窄（2.3.5 只收 `sort` 后最后一份）。收窄失败**只 WARN**（hardening 已先
+/// 跑过；这里再失败不应让服务进入重启循环）。
+///
+/// **2.3.7（P1-01/P2-03）**：读**当前配置**不再套用备份的 4 MiB / `nlink==1` 限制
+/// （配置 > 4 MiB 或被硬链接时 2.3.6 会失去去重、每次启动多一份备份）；候选备份的读取
+/// 上限 = 当前配置长度（内容相同 ⇒ 长度必然相同，更大的文件 fstat 直接跳过、不读内容）。
+fn find_identical_startup_backup(cfg_path: &Path, label: &str) -> std::io::Result<Option<PathBuf>> {
+    let dir = cfg_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Some(cfg_name) = cfg_path.file_name() else {
+        return Ok(None);
+    };
+    // **2.3.8（P3-05）**：同时匹配"有界派生名"与"原名字"两种前缀（旧长名备份仍能去重）。
+    // **2.4.2（P2-01）**：按**原始字节**匹配 —— 2.4.1 在这里要求 `to_str()`，非 UTF-8 配置名
+    // 直接返回 `None` ⇒ 去重失效，每次 changed 启动都新建一份 `.bak.*`（可无界增长）。
+    use std::os::unix::ffi::OsStrExt;
+    let bounded = backup_cfg_name_os(cfg_name);
+    let mk_prefix = |base: &OsStr| -> Vec<u8> {
+        let mut v = base.as_bytes().to_vec();
+        v.extend_from_slice(format!(".bak.{label}-").as_bytes());
+        v
+    };
+    let mut prefixes: Vec<Vec<u8>> = vec![mk_prefix(bounded.as_os_str())];
+    if bounded.as_os_str() != cfg_name {
+        prefixes.push(mk_prefix(cfg_name));
+    }
+    let Ok(Some(current)) = read_regular_bounded(cfg_path, false, STARTUP_CONFIG_MAX_BYTES, false)
+    else {
+        return Ok(None);
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(None);
+    };
+    let want = startup_backup_mode(cfg_path).unwrap_or(0o640);
+    let read_limit = current.len() as u64;
+    let mut hits: Vec<PathBuf> = Vec::new();
+    for entry in entries.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let Some(suffix) = prefixes
+            .iter()
+            .find_map(|p| name.as_bytes().strip_prefix(p.as_slice()))
+        else {
+            continue;
+        };
+        let Ok(suffix) = std::str::from_utf8(suffix) else {
+            continue;
+        };
+        if !is_timestamp_suffix(suffix) {
+            continue;
+        }
+        match read_regular_bounded(&path, true, read_limit, true) {
+            Ok(Some(bytes)) if bytes == current => hits.push(path),
+            _ => {}
+        }
+    }
+    hits.sort();
+    for hit in &hits {
+        let Ok(md) = std::fs::symlink_metadata(hit) else {
+            continue;
+        };
+        if !md.file_type().is_file() || md.nlink() > 1 {
+            continue;
+        }
+        let got = md.permissions().mode() & 0o777;
+        if got & !want == 0 {
+            continue;
+        }
+        tracing::warn!(
+            backup = %hit.display(),
+            got = format!("{got:o}"),
+            want = format!("{want:o}"),
+            "启动备份权限宽于源文件/0640：正在收窄（备份可能含 API token）"
+        );
+        match narrow_backup_permissions(hit, want, false) {
+            Ok(()) => {
+                let _ = sync_parent_dir_best_effort(hit);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    backup = %hit.display(),
+                    error = %e.text(),
+                    "启动备份权限收窄失败：保留原状并继续启动（hardening 已尝试过；可用性优先）"
+                );
+            }
+        }
+    }
+    Ok(hits.pop())
 }
 
 /// **2.1.20（A-07）**：当 `config.json` 的 `rules` 会被独立规则文件**遮蔽**时打 WARN。
@@ -1921,8 +3857,12 @@ pub fn warn_if_config_rules_are_shadowed(cfg: &Value) -> Option<(usize, String)>
 /// - **1** = 2.1.0 … 2.1.15（无 `config_version` 键）。迁移 1→2：写入显式版本号 +
 ///   本轮新增键的默认值（`udp_workers=0` / `single_flight=true` / `warmup{...}`）；
 /// - **2** = 2.1.16 … 2.1.21（`rules` 镜像键仍在 `config.json` 里）；
-/// - **3** = 2.1.22（当前）：规则唯一真源 = `state/rules.json`，
-///   `config.json` 的 `rules` 镜像键**在迁移中删除**（见 `migrate_v2_to_v3`）。
+/// - **3** = 2.1.22 … 2.3.0：规则唯一真源 = `state/rules.json`，
+///   `config.json` 的 `rules` 镜像键**在迁移中删除**（见 `migrate_v2_to_v3`）；
+/// - **4** = 2.3.1：补 `api.trusted_proxies=[]` 子键（新装/升级形状一致），并把旧 PUT
+///   遗留的 `host:port` / `addr:port` 归一为 `host` + `port`（见 `normalize_v4_shape`）。
+///   **2.3.3（P3-03）起**：这两项**与版本解耦** —— 每次启动都会幂等检测，v4 残留形态
+///   同样会被修好并纳入启动写前备份。
 ///
 /// 返回 `(来源版本, 人类可读的迁移步骤列表)`。
 ///
@@ -1993,7 +3933,109 @@ fn migrate_schema_full(
             "v2→v3: 写入 config_version={CURRENT_CONFIG_VERSION}"
         ));
     }
+    // ---- **2.3.3（P3-03）：v4 形状归一与版本解耦** ----
+    // 2.3.2 只在 `from < 4` 时补 `api.trusted_proxies` 子键、归一旧 `host:port`。于是
+    // "已是 v4 但残留旧形态"（手工编辑 / `state_persist=false` 未落盘 / 回滚后再改回…）
+    // 既不归一、也没有启动备份。2.3.3 起这两步**每次启动都跑且幂等**：已符合形状 ⇒ 零步骤
+    // （`changed=false` ⇒ 不产生备份）；有残留 ⇒ 进 steps 并触发写前备份。
+    steps.extend(normalize_v4_shape(cfg));
+    if from < 4 {
+        if let Some(o) = cfg.as_object_mut() {
+            o.insert("config_version".into(), json!(CURRENT_CONFIG_VERSION));
+        }
+        steps.push(format!(
+            "v3→v4: 写入 config_version={CURRENT_CONFIG_VERSION}"
+        ));
+    }
     (from, steps)
+}
+
+/// **2.3.1（P3-04/P3-06）/ 2.3.3（P3-03）：v4 配置形状归一（与 `config_version` 解耦）**。
+///
+/// 两项**等价改写 / 纯加法**（不删除用户数据）：
+/// 1. **P3-04**：补 `api.trusted_proxies: []` 子键 —— 模板/新装一直是 4 个子键，
+///    而升级配置只有 3 个（`host/port/token`）；补齐后新装与升级形状一致，
+///    `GET /api/config.api` 不再缺字段（行为不变：缺省 `[]` = 不采信 XFF）。
+/// 2. **P3-06**：旧版 PUT 落库的 `host="1.1.1.1:53"` / `"name:53"` / `"[::1]:53"` /
+///    `addr="...:port"` 归一为 `host`（或 `addr`）+ 独立 `port`，并 WARN 一次。
+///    连接层此前把它当 hostname 解析 ⇒ 必然失败（需人工归一）；现在启动即等价归一，
+///    连接目标不变（同 host + 同端口），只是形态合法化。
+///
+/// **幂等**：已符合 v4 形状 ⇒ 返回**空** `Vec`（无步骤 ⇒ 启动不生成备份）。
+/// **2.3.3（P3-03）起在每次启动都调用**（不再只在 `from < 4` 时调用）：手工编辑、
+/// `state_persist=false` 未落盘、回滚后再改回等路径留下的 v4 残留形态同样会被修好。
+///
+/// **启动会持久化归一（2.3.2 / P3-01 文案统一；2.3.3 备份判据与版本解耦）**：归一结果只在
+/// 内存里构造，但启动后 state 的首次提交（`writer=subscribe:refresh`）会把它写回
+/// `config.json`；因此启动路径在**任何 state 提交之前**按 `changed` 备份为
+/// `config.json.bak.v{from|v4}-<ts>`（见 [`backup_config_before_startup_migration`]）。
+/// `migrate-config` 命令则走自己的 `.bak.<ts>` 备份 + 原子写回。
+fn normalize_v4_shape(cfg: &mut Value) -> Vec<String> {
+    let mut steps: Vec<String> = Vec::new();
+    // ① `api.trusted_proxies` 子键。
+    if let Some(api) = cfg.get_mut("api").and_then(Value::as_object_mut) {
+        if !api.contains_key("trusted_proxies") {
+            api.insert("trusted_proxies".into(), json!([]));
+            steps.push(
+                "补 api.trusted_proxies=[]（受信反向代理；空 = 不采信 X-Forwarded-For）".into(),
+            );
+        }
+    }
+    // ② 旧 `host:port` / `addr:port` 归一。
+    steps.extend(normalize_legacy_upstream_host_ports(cfg));
+    steps
+}
+
+/// **2.3.1（P3-06）/ 2.3.3（P3-03）**：把旧版 PUT 遗留的 `host:port` / `addr:port` 幂等
+/// 归一为 `host`/`addr` + `port`。已归一 ⇒ 返回空 `Vec`。
+fn normalize_legacy_upstream_host_ports(cfg: &mut Value) -> Vec<String> {
+    let mut steps: Vec<String> = Vec::new();
+    let Some(list) = cfg.get_mut("upstreams").and_then(Value::as_array_mut) else {
+        return steps;
+    };
+    for (index, u) in list.iter_mut().enumerate() {
+        let Some(o) = u.as_object_mut() else {
+            continue;
+        };
+        let host_old = o.get("host").and_then(Value::as_str).map(str::to_string);
+        let addr_old = o.get("addr").and_then(Value::as_str).map(str::to_string);
+        let host_norm = host_old.as_deref().and_then(split_legacy_host_port);
+        let addr_norm = addr_old.as_deref().and_then(split_legacy_host_port);
+        let Some(embedded_port) = host_norm
+            .as_ref()
+            .map(|(_, p)| *p)
+            .or_else(|| addr_norm.as_ref().map(|(_, p)| *p))
+        else {
+            continue;
+        };
+        if let Some((base, _)) = host_norm {
+            o.insert("host".into(), json!(base));
+        }
+        if let Some((base, _)) = addr_norm {
+            o.insert("addr".into(), json!(base));
+        }
+        o.insert("port".into(), json!(embedded_port));
+        let id = o
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let old = host_old.or(addr_old).unwrap_or_default();
+        tracing::warn!(
+            upstream = %id,
+            index,
+            old = %old,
+            port = embedded_port,
+            "旧版 PUT 遗留的 \"host:port\" 已**启动时自动归一**为 host + port（连接目标不变）；\
+             2.3.3 起该归一与 config_version 解耦（每次启动幂等检测）；本次启动若有任何配置\
+             变更，会在 state 首次提交前备份为 `config.json.bak.v{{from|v4}}-<ts>`\
+             （也可用 `ebpdns migrate-config` 主动完成并备份）"
+        );
+        steps.push(format!(
+            "归一化上游 #{index}（{id}）的 host:port → host + port={embedded_port}"
+        ));
+    }
+    steps
 }
 
 /// **2.1.22 阶段一：2 → 3 迁移**（规则唯一真源 `state/rules.json`，删除镜像键）。
@@ -2614,8 +4656,679 @@ fn legacy_upstream_compat(cfg: &mut Value) -> Vec<String> {
     warnings
 }
 
+/// **2.2.9（P1-01/P3-06）/ 2.3.1（P3-05）**：连接层 SSRF 预检命中的单条上游。
+#[derive(Debug, Clone)]
+struct UpstreamCompatHit {
+    index: usize,
+    id: String,
+    addr: String,
+    /// 连接层实际使用的端口（与 `cfg_to_resolver` 的缺省/夹取规则同源）。
+    port: u16,
+    kind: UpstreamCompatKind,
+}
+
+/// 命中类别（决定启动是"内存 overlay 自动兼容"还是"仅 WARN"）。
+#[derive(Debug, Clone)]
+enum UpstreamCompatKind {
+    /// **键缺失** + 私网字面量：允许"仅内存自动兼容"（P2-01）。
+    PrivateLiteralMissingKey,
+    /// **键缺失** + **本地名**（无点单标签 / `.local` / `.lan` / `.internal` /
+    /// `.home.arpa`）解析到私网：**2.3.2（P3-03）** 起重新限定为"仅本地名"才自动兼容。
+    ResolvedPrivateMissingKey(Vec<std::net::IpAddr>),
+    /// **键缺失** + **公网 FQDN** 解析到私网：**只 WARN，不进入 overlay**。
+    ///
+    /// **2.3.2（P3-03）**：普通公网域名（如可被外部控制解析结果的 `rebind.example`）
+    /// 解析到私网时自动允许会重新打开 DNS rebinding 授权窗口 ⇒ 连接层继续拒绝，
+    /// 只提示"如确为内网上游请显式 allow_private_ip=true / 改用固定内网地址"。
+    PublicResolvedPrivateMissingKey(Vec<std::net::IpAddr>),
+    /// **键缺失** + 主机名无法解析：只 WARN（不阻断启动）。
+    UnresolvedMissingKey(String),
+    /// 显式 `allow_private_ip=false`：**尊重**，只 WARN「连接层将拒绝」。
+    ExplicitDeny {
+        resolved_private: Vec<std::net::IpAddr>,
+    },
+    /// **2.3.0（P3-05）/ 2.3.1（P3-06）**：旧 PUT 遗留的 `host` 内嵌端口
+    /// （`1.1.1.1:53` / `name:53`）。启动迁移会**自动归一**（`v3→v4`），此处只是
+    /// 未经过迁移的路径（热重载/单测）的兜底：只 WARN，不再当 hostname 做 DNS。
+    LegacyHostWithPort { embedded_port: u16 },
+}
+
+/// **2.3.2（P2-01）**：连接层按协议使用的**缺省端口**（唯一来源）。
+///
+/// `doh`/`doh3` = 443、`dot`/`doq` = 853、其它（`udp`/`tcp`）= 53。
+///
+/// 2.3.1 的 P2-01 根因就是这里分叉过：overlay 的端口键写死缺省 53，而
+/// [`cfg_to_resolver`] 对 DoH/DoH3 缺省 443 ⇒ 缺 port 的私网 DoH 上游启动 WARN 说
+/// "已建立内存 overlay 自动兼容"，实际 overlay 键 `(host,53)` 与连接层的 `(host,443)`
+/// 不相等、不命中，连接层仍拒绝 ⇒ 查询静默 SERVFAIL。现在扫描/overlay/显式键集合/
+/// `cfg_to_resolver` **全部**调用本函数，不可能再分叉。
+fn default_upstream_port(proto: &str) -> u16 {
+    match proto.trim().to_ascii_lowercase().as_str() {
+        "doh" | "doh3" => 443,
+        "dot" | "doq" => 853,
+        _ => 53,
+    }
+}
+
+/// 连接层使用的上游端口（与 [`cfg_to_resolver`] 的缺省/夹取规则**同源**）。
+///
+/// **2.3.2（P2-01）**：缺 `port` 时按 `proto` 取 [`default_upstream_port`]（此前固定 53）。
+fn upstream_cfg_port(o: &serde_json::Map<String, Value>) -> u16 {
+    if let Some(p) = o.get("port").and_then(v_u64) {
+        return p.clamp(1, 65_535) as u16;
+    }
+    let proto = o.get("proto").and_then(Value::as_str).unwrap_or("udp");
+    default_upstream_port(proto)
+}
+
+/// overlay 的 host 归一：去空白、去 `[]`（v6 字面量），用于大小写不敏感比较。
+fn normalize_compat_host(host: &str) -> String {
+    host.trim().trim_matches(['[', ']']).trim().to_string()
+}
+
+/// **2.3.2（P3-03）/ 2.3.3（P3-02）**：主机名是否属于**本地命名空间**（DNS rebinding 风险可控）。
+///
+/// 只有本地名才允许"缺键 + 解析到私网 ⇒ 仅内存 overlay 自动兼容"：
+/// * 无点单标签（`localhost` / 内网短名 `intranet`）；
+/// * `.local`（RFC 6762 mDNS）、`.lan`、`.internal`、`.home.arpa`（RFC 8375）、
+///   `.localhost`（**RFC 6761 特殊用途域**，2.3.3 补齐：`dns.localhost` / `app.localhost`）
+///   后缀。
+///
+/// 普通公网 FQDN（`rebind.example` / `dns.example.com`）解析到私网时**只 WARN**、
+/// **不 overlay** —— 否则一个可被外部控制解析结果的名字会重新打开 DNS rebinding 授权窗口
+/// （攻击者先把它解析到公网通过校验，再改解析到私网获得 `allow_private_ip=true` 的效果）。
+/// 判据大小写不敏感，并忽略末尾一个根点（`localhost.`）。
+fn is_local_upstream_hostname(host: &str) -> bool {
+    let h = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    if !h.contains('.') {
+        return true; // 无点单标签（含 localhost）。
+    }
+    // **2.3.3（P3-02）**：`.localhost` 是 RFC 6761 的特殊用途本地域（解析器必须解析到
+    // loopback），与 `.local`/`.lan`/`.internal`/`.home.arpa` 同类；漏掉它会把
+    // `foo.localhost` 当公网 FQDN ⇒ 只 WARN、不 overlay、连接层拒绝。
+    [".local", ".lan", ".internal", ".home.arpa", ".localhost"]
+        .iter()
+        .any(|suffix| h.ends_with(suffix))
+}
+
+/// **2.3.2（P3-03）**：对"缺键 + 解析到私网"的主机名分类（纯函数，便于无 DNS 单测）。
+///
+/// 本地名 ⇒ [`UpstreamCompatKind::ResolvedPrivateMissingKey`]（进入 overlay）；
+/// 其它（公网 FQDN）⇒ [`UpstreamCompatKind::PublicResolvedPrivateMissingKey`]（只 WARN）。
+fn classify_resolved_private(host: &str, ips: Vec<std::net::IpAddr>) -> UpstreamCompatKind {
+    if is_local_upstream_hostname(host) {
+        UpstreamCompatKind::ResolvedPrivateMissingKey(ips)
+    } else {
+        UpstreamCompatKind::PublicResolvedPrivateMissingKey(ips)
+    }
+}
+
+/// **2.3.0（P2-01/P3-01/P3-04/P3-05）/ 2.3.1（P3-01/P3-05/P3-06）**：扫描
+/// 「enabled 且连接层可能拒绝」的上游，产出**命中清单**。本函数只做判定，
+/// **不修改配置**；调用方决定是否建立内存 overlay。
+///
+/// 语义分类：
+/// * **缺 `allow_private_ip` 键 + 私网字面量** → `PrivateLiteralMissingKey`
+///   ⇒ 内存 overlay 自动兼容；
+/// * **缺键 + 本地名解析到私网** → `ResolvedPrivateMissingKey` ⇒ 仅内存 overlay 自动兼容
+///   （`localhost` / 无点单标签 / `.local` / `.lan` / `.internal` / `.home.arpa`）；
+/// * **缺键 + 公网 FQDN 解析到私网** → `PublicResolvedPrivateMissingKey` ⇒ **只 WARN、
+///   不 overlay**（2.3.2 / P3-03：防 DNS rebinding 授权窗口）；
+/// * **显式 `allow_private_ip=false`** → `ExplicitDeny` ⇒ 尊重显式拒绝，只 WARN
+///   「连接层将拒绝」，**绝不改成 true**。
+///
+/// **P3-05**：旧版 PUT 落库的 `host="1.1.1.1:53"` / `"name:53"` 被单独识别为
+/// `LegacyHostWithPort`。启动迁移（schema `v3→v4`）会把它归一成 `host`+`port` 并写盘
+/// 一次；走到本函数仍未归一的历史路径（热重载/单测）只 WARN 一次，**不再当 hostname
+/// 做 DNS**（消除每轮启动/重载的 WARN 噪声）。
+///
+/// `resolve=false` 时**完全不做 DNS**（热重载/offline 校验路径用它 ⇒ 锁内零 DNS）。
+fn scan_upstream_connection_compat(
+    cfg: &Value,
+    budget: Duration,
+    resolve: bool,
+) -> Vec<UpstreamCompatHit> {
+    let Some(list) = cfg.get("upstreams").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    // index,id,host,port,explicit_deny
+    let mut pending: Vec<(usize, String, String, u16, bool)> = Vec::new();
+    let mut hits: Vec<UpstreamCompatHit> = Vec::new();
+    for (index, u) in list.iter().enumerate() {
+        let Some(o) = u.as_object() else {
+            continue;
+        };
+        if !o.get("enabled").and_then(v_bool).unwrap_or(true) {
+            continue; // 禁用条目不参与连接，不告警。
+        }
+        let explicit = o.get("allow_private_ip").and_then(v_bool);
+        if explicit == Some(true) {
+            continue; // 用户已显式允许。
+        }
+        let host_raw = o
+            .get("host")
+            .and_then(Value::as_str)
+            .or_else(|| o.get("addr").and_then(Value::as_str))
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if host_raw.is_empty() {
+            continue;
+        }
+        let id = o
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let port = upstream_cfg_port(o);
+        // **P3-05**：旧 `host:port` 形态先识别，避免被当作 hostname 去解析（噪声源）。
+        // 注意：必须在去掉 `[]` 之前识别 `[v6]:port`，因此这里用未去括号的原串。
+        if let Some((_base, embedded)) = split_legacy_host_port(&host_raw) {
+            hits.push(UpstreamCompatHit {
+                index,
+                id,
+                addr: host_raw,
+                port,
+                kind: UpstreamCompatKind::LegacyHostWithPort {
+                    embedded_port: embedded,
+                },
+            });
+            continue;
+        }
+        let host = host_raw.trim_matches(['[', ']']).to_string();
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            if ebpdns_upstream::is_non_global_ip(ip) {
+                match explicit {
+                    // 显式 false：尊重，只提示连接层会拒绝。
+                    Some(false) => hits.push(UpstreamCompatHit {
+                        index,
+                        id,
+                        addr: format!("{ip}"),
+                        port,
+                        kind: UpstreamCompatKind::ExplicitDeny {
+                            resolved_private: vec![ip],
+                        },
+                    }),
+                    // 键缺失：唯一可自动兼容的类别（由调用方建 overlay）。
+                    _ => hits.push(UpstreamCompatHit {
+                        index,
+                        id,
+                        addr: format!("{ip}"),
+                        port,
+                        kind: UpstreamCompatKind::PrivateLiteralMissingKey,
+                    }),
+                }
+            }
+            continue;
+        }
+        // 主机名：只有"键缺失"或"显式 false（用于说明连接层会拒绝）"才值得解析；
+        // `resolve=false`（热重载）时一律跳过 —— 本函数此时**没有任何 DNS**。
+        if explicit == Some(false) {
+            if resolve {
+                pending.push((index, id, host, port, true));
+            }
+            continue;
+        }
+        if resolve {
+            pending.push((index, id, host, port, false));
+        }
+    }
+    if pending.is_empty() {
+        hits.sort_by_key(|h| h.index);
+        return hits;
+    }
+    // 主机名并发解析（线程逃生：到预算仍未回 ⇒ Unresolved，启动不被拖死）。
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<Vec<std::net::IpAddr>, String>)>();
+    let n = pending.len();
+    for (index, _id, host, port, _) in &pending {
+        let tx = tx.clone();
+        let index = *index;
+        let host = host.clone();
+        let port = *port;
+        std::thread::spawn(move || {
+            let r = (host.as_str(), port)
+                .to_socket_addrs()
+                .map(|it| it.map(|a| a.ip()).collect::<Vec<_>>())
+                .map_err(|e| e.to_string());
+            let _ = tx.send((index, r));
+        });
+    }
+    drop(tx);
+    let mut resolved: HashMap<usize, Result<Vec<std::net::IpAddr>, String>> = HashMap::new();
+    let deadline = Instant::now() + budget;
+    while resolved.len() < n {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(left) {
+            Ok((index, r)) => {
+                resolved.insert(index, r);
+            }
+            Err(_) => break,
+        }
+    }
+    for (index, id, host, port, explicit_deny) in pending {
+        let addr = host.clone();
+        let kind = match resolved.remove(&index) {
+            Some(Ok(ips)) => {
+                let bad: Vec<std::net::IpAddr> = ips
+                    .iter()
+                    .copied()
+                    .filter(|ip| ebpdns_upstream::is_non_global_ip(*ip))
+                    .collect();
+                if bad.is_empty() {
+                    continue;
+                }
+                if explicit_deny {
+                    UpstreamCompatKind::ExplicitDeny {
+                        resolved_private: bad,
+                    }
+                } else {
+                    // **2.3.2（P3-03）**：只有本地名才自动兼容（rebinding 窗口可控）；
+                    // 公网 FQDN 解析到私网 ⇒ 只 WARN、不 overlay。
+                    classify_resolved_private(&host, bad)
+                }
+            }
+            Some(Err(e)) => {
+                if explicit_deny {
+                    continue; // 显式 false + 解析失败：无需提示（连接层会拒绝，语义已明确）。
+                }
+                UpstreamCompatKind::UnresolvedMissingKey(e)
+            }
+            None => {
+                if explicit_deny {
+                    continue;
+                }
+                UpstreamCompatKind::UnresolvedMissingKey("解析超时".to_string())
+            }
+        };
+        hits.push(UpstreamCompatHit {
+            index,
+            id,
+            addr,
+            port,
+            kind,
+        });
+    }
+    hits.sort_by_key(|h| h.index);
+    hits
+}
+
+impl UpstreamCompatKind {
+    fn tag(&self) -> &'static str {
+        match self {
+            Self::PrivateLiteralMissingKey => "private_literal_missing_key",
+            Self::ResolvedPrivateMissingKey(_) => "resolved_private_missing_key",
+            Self::PublicResolvedPrivateMissingKey(_) => "public_resolved_private_missing_key",
+            Self::UnresolvedMissingKey(_) => "unresolved_missing_key",
+            Self::ExplicitDeny { .. } => "explicit_deny",
+            Self::LegacyHostWithPort { .. } => "legacy_host_with_port",
+        }
+    }
+}
+
+/// **2.3.0（P2-01）/ 2.3.1（P3-01/P3-05）**：自动兼容的**唯一载体** —— 以
+/// `host + port` 为**稳定键**（同时记录扫描时的 id，仅用于日志/去重）。
+///
+/// 它**不进配置对象**：启动/热重载只把 overlay 应用到 `ResolverConfig`
+/// （连接层的 `allow_private_ip`），因此订阅刷新、`PUT /api/config`、`PUT /api/upstreams/*`
+/// 都不可能把"缺失键"写成 `true`；磁盘配置逐字节不变。
+///
+/// **2.3.1（P3-05）**：旧实现以 `upstream.id` 为键 —— ① `insert` 跳过空 id，**无 id** 的
+/// 历史上游永远进不了 overlay；② **重复 id** 让"显式键集合"按 id 误伤另一条，连接层
+/// 仍然拒绝。现在用连接层的真实目标 `host + port` 命中：无 id（`id` 缺省 = host）、
+/// 重复 id（host 不同即不同键）都能兼容且不误伤。`Vec` 而不是 `HashMap`：条数就是
+/// 命中上游数（通常 < 10），顺序稳定便于测试。
+#[derive(Debug, Default, Clone)]
+struct CompatOverlay {
+    allow: Vec<CompatAllow>,
+}
+
+/// 一条内存兼容授权（`host + port` 为键）。
+#[derive(Debug, Clone)]
+struct CompatAllow {
+    /// 扫描到的 host（已去 `[]`；比较时大小写不敏感）。
+    host: String,
+    port: u16,
+}
+
+impl CompatOverlay {
+    fn insert(&mut self, hit: &UpstreamCompatHit) -> bool {
+        let host = normalize_compat_host(&hit.addr);
+        if host.is_empty() {
+            return false;
+        }
+        if self
+            .allow
+            .iter()
+            .any(|a| a.port == hit.port && a.host.eq_ignore_ascii_case(&host))
+        {
+            return false; // 同一 host+port 只授权一次。
+        }
+        self.allow.push(CompatAllow {
+            host,
+            port: hit.port,
+        });
+        tracing::debug!(
+            upstream = %hit.id,
+            host = %hit.addr,
+            port = hit.port,
+            "内存兼容 overlay 新增条目（不写盘）"
+        );
+        true
+    }
+
+    fn merge(&mut self, other: Self) {
+        for a in other.allow {
+            if !self
+                .allow
+                .iter()
+                .any(|b| b.port == a.port && b.host.eq_ignore_ascii_case(&a.host))
+            {
+                self.allow.push(a);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.allow.len()
+    }
+
+    /// 只对"键仍缺失 + `host`/`port` 与扫描时一致"的上游放开；显式键（true/false）一律跳过。
+    ///
+    /// **P3-05**：显式键集合按 `host + port` 收集（不再按 id）—— 同一 `host+port` 只要
+    /// 有一条显式键，就整体跳过 overlay（**不覆盖用户显式值**，也不会因重复 id 误伤）。
+    fn apply(&self, rc: &mut ResolverConfig, cfg: &Value) -> usize {
+        let explicit: std::collections::HashSet<(String, u16)> = cfg
+            .get("upstreams")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|u| {
+                        let o = u.as_object()?;
+                        if !o.contains_key("allow_private_ip") {
+                            return None;
+                        }
+                        let host = o
+                            .get("host")
+                            .and_then(Value::as_str)
+                            .or_else(|| o.get("addr").and_then(Value::as_str))?;
+                        Some((normalize_compat_host(host), upstream_cfg_port(o)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut n = 0usize;
+        for u in rc.upstreams.iter_mut() {
+            if u.allow_private_ip {
+                continue;
+            }
+            let host = normalize_compat_host(&u.host);
+            if explicit.contains(&(host.clone(), u.port)) {
+                continue;
+            }
+            if self
+                .allow
+                .iter()
+                .any(|a| a.port == u.port && a.host.eq_ignore_ascii_case(&host))
+            {
+                u.allow_private_ip = true;
+                n += 1;
+            }
+        }
+        n
+    }
+}
+
+/// 从命中清单构造 overlay：**只有**两类"缺键"命中进入 ——
+/// ① 私网字面量（P2-01）；② **本地名**解析到私网（2.3.2 / P3-03：公网 FQDN 只 WARN）。
+/// 显式 `allow_private_ip=false`、"公网 FQDN 解析到私网"与"解析失败/超时"永远不进入。
+fn build_compat_overlay(hits: &[UpstreamCompatHit]) -> CompatOverlay {
+    let mut o = CompatOverlay::default();
+    for h in hits {
+        if matches!(
+            h.kind,
+            UpstreamCompatKind::PrivateLiteralMissingKey
+                | UpstreamCompatKind::ResolvedPrivateMissingKey(_)
+        ) {
+            o.insert(h);
+        }
+    }
+    o
+}
+
+/// 进程内只告警一次（同一 `(类别,id,addr)` 不因热重载/订阅刷新重复刷屏）。
+fn warn_once(key: String, f: impl FnOnce()) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let m = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    if g.insert(key) {
+        drop(g);
+        f();
+    }
+}
+
+/// 逐条 WARN（去重）+ 汇总计数。**不修改 cfg**。
+fn log_compat_hits(hits: &[UpstreamCompatHit]) {
+    for hit in hits {
+        let key = format!("{}:{}:{}", hit.kind.tag(), hit.id, hit.addr);
+        match &hit.kind {
+            UpstreamCompatKind::PrivateLiteralMissingKey => warn_once(key, || {
+                tracing::warn!(
+                    upstream = %hit.id,
+                    addr = %hit.addr,
+                    compat = "private_literal_overlay",
+                    "内网/私网上游缺 `allow_private_ip` 键：2.3.0 仅在**内存 overlay** 中为**该上游**\
+                     自动允许（不写盘、不进入可持久化配置）。迁移建议：在 config.json 的该上游显式补 \
+                     \"allow_private_ip\": true 后重启；不需要内网上游请改回公网地址"
+                );
+            }),
+            UpstreamCompatKind::ResolvedPrivateMissingKey(ips) => warn_once(key, || {
+                tracing::warn!(
+                    upstream = %hit.id,
+                    addr = %hit.addr,
+                    resolved = ?ips,
+                    compat = "resolved_private_overlay",
+                    "上游**本地名**解析到内网/保留地址且缺 `allow_private_ip` 键：2.3.2 起仅对本地名\
+                     （无点单标签 / .local / .lan / .internal / .home.arpa；**2.3.3 起含 RFC 6761 的 \
+                     .localhost**）保留**内存 overlay** 自动兼容（不写盘、不进入可持久化配置），\
+                     避免 2.2.9 旧配置升级后静默 SERVFAIL。公网 FQDN 解析到私网不再自动兼容\
+                     （防 DNS rebinding）；如需保留请显式设置 \"allow_private_ip\": true，\
+                     或显式 false 关闭自动兼容"
+                );
+            }),
+            UpstreamCompatKind::PublicResolvedPrivateMissingKey(ips) => warn_once(key, || {
+                tracing::warn!(
+                    upstream = %hit.id,
+                    addr = %hit.addr,
+                    resolved = ?ips,
+                    compat = "public_resolved_private_warn_only",
+                    "上游**公网 FQDN** 解析到内网/保留地址且缺 `allow_private_ip` 键：2.3.2 起\
+                     **只 WARN、不建立内存 overlay**（防 DNS rebinding 授权窗口），连接层将拒绝\
+                     该上游；如确为内网上游请显式设置 \"allow_private_ip\": true（并确认该名字\
+                     的解析结果不可被外部控制），否则改用固定内网地址"
+                );
+            }),
+            UpstreamCompatKind::UnresolvedMissingKey(e) => warn_once(key, || {
+                tracing::warn!(
+                    upstream = %hit.id,
+                    addr = %hit.addr,
+                    error = %e,
+                    "上游主机名当前无法解析：启动不阻断（连接层会在每次查询时重新解析）；\
+                     若解析到内网将被拒绝（不会自动允许）。若这是内网上游请显式设置 \
+                     allow_private_ip=true；DNS 临时故障下要写入/校验可通过 allow_unresolved 或 \
+                     `check-config --offline`"
+                );
+            }),
+            UpstreamCompatKind::ExplicitDeny { resolved_private } => warn_once(key, || {
+                tracing::warn!(
+                    upstream = %hit.id,
+                    addr = %hit.addr,
+                    resolved = ?resolved_private,
+                    "上游**显式**设置 allow_private_ip=false：已尊重显式拒绝，连接层将拒绝该\
+                     内网/保留地址上游（2.3.1 不会自动改为 true，也不会写盘）"
+                );
+            }),
+            UpstreamCompatKind::LegacyHostWithPort { embedded_port } => warn_once(key, || {
+                tracing::warn!(
+                    upstream = %hit.id,
+                    host = %hit.addr,
+                    embedded_port,
+                    "上游 host 是旧版 PUT 遗留的 \"host:port\" 形态（连接层无法解析）：已跳过对该串的 \
+                     DNS 解析以避免重复 WARN。请用 PUT /api/upstreams/{{id}} 的 addr 归一回 host+port\
+                     （或直接编辑配置）"
+                );
+            }),
+        }
+    }
+    let n = hits
+        .iter()
+        .filter(|h| {
+            matches!(
+                h.kind,
+                UpstreamCompatKind::PrivateLiteralMissingKey
+                    | UpstreamCompatKind::ResolvedPrivateMissingKey(_)
+            )
+        })
+        .count();
+    if n > 0 {
+        warn_once("compat_aggregate".to_string(), || {
+            tracing::warn!(
+                compat_private_upstreams = n,
+                "已为 {} 个「缺 allow_private_ip 键 + 私网（字面量或解析结果）」上游建立\
+                 **内存 overlay**（仅 ResolverConfig 生效；磁盘配置未改动，显式 false 不在其中）",
+                n
+            );
+        });
+    }
+}
+
+/// **2.3.0（P3-05）**：识别旧 `host:port`（IPv4/hostname:port、[v6]:port）。
+///
+/// 返回 `Some((base, port))` 仅当**整串不是合法 IP 字面量**且尾部是 1..=65535 的数字。
+/// 纯 IPv6（多个冒号）与纯 IP 不算。
+fn split_legacy_host_port(host: &str) -> Option<(String, u16)> {
+    let h = host.trim();
+    if let Some(rest) = h.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let inner = &rest[..end];
+        let tail = rest[end + 1..].strip_prefix(':')?;
+        inner.parse::<std::net::Ipv6Addr>().ok()?;
+        let p: u16 = tail.parse().ok()?;
+        return (p > 0).then(|| (inner.to_string(), p));
+    }
+    if h.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    if h.matches(':').count() != 1 {
+        return None;
+    }
+    let (base, tail) = h.rsplit_once(':')?;
+    if base.is_empty() || tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let p: u16 = tail.parse().ok()?;
+    (p > 0).then(|| (base.to_string(), p))
+}
+
+/// **2.3.0（P3-03）**：从配置读取 NAT64 前缀（缺省 = well-known 一条）。
+fn nat64_prefixes_from_cfg(cfg: &Value) -> Vec<String> {
+    cfg.get("nat64_prefixes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec!["64:ff9b::/96".to_string()])
+}
+
+/// **2.3.0（P3-03）**：把配置里的 NAT64 前缀下发到连接层判据（启动/热重载/校验共用）。
+fn apply_nat64_prefixes(cfg: &Value) -> Result<(), String> {
+    let list = nat64_prefixes_from_cfg(cfg);
+    ebpdns_upstream::set_nat64_prefixes(&list)?;
+    Ok(())
+}
+
+/// **2.3.0（P3-04/P3-06）**：`check-config` 的「连接层会拒绝 / 需显式迁移」逐条 WARN。
+///
+/// `offline=true` 时**跳过主机名 DNS**（只做字面量/IP/旧 host:port 判定），
+/// 让离线/断网/DNS 故障环境下的 `check-config` 不会变慢或产生随网络变化的告警。
+fn check_config_connection_warns(cfg: &Value, offline: bool) -> Vec<String> {
+    let hits = scan_upstream_connection_compat(
+        cfg,
+        Duration::from_millis(if offline { 0 } else { 1_500 }),
+        !offline,
+    );
+    let mut out: Vec<String> = hits
+        .into_iter()
+        .map(|h| match h.kind {
+            UpstreamCompatKind::PrivateLiteralMissingKey => format!(
+                "上游 `{}`（{}）是内网/保留地址且缺 `allow_private_ip` 键：启动会**仅内存**\
+                 自动兼容（磁盘不变）。如为有意配置，请显式补 \"allow_private_ip\": true 持久化；\
+                 否则连接层会拒绝该上游",
+                h.id, h.addr
+            ),
+            UpstreamCompatKind::ResolvedPrivateMissingKey(ips) => format!(
+                "上游 `{}`（{}）是**本地名**且解析到内网/保留地址 {:?}、缺 `allow_private_ip` 键：\
+                 2.3.2 起**启动会仅内存自动兼容**（不写盘），因此升级后不会静默 SERVFAIL；\
+                 **2.3.3 起本地名含 RFC 6761 的 `.localhost`**（如 `dns.localhost`）；\
+                 如需持久化请显式补 \"allow_private_ip\": true；若该名字的解析结果可被外部控制，\
+                 请显式补 false 关闭自动兼容",
+                h.id, h.addr, ips
+            ),
+            UpstreamCompatKind::PublicResolvedPrivateMissingKey(ips) => format!(
+                "上游 `{}`（{}）是**公网 FQDN** 但解析到内网/保留地址 {:?}：2.3.2 起**只 WARN、\
+                 不建立内存 overlay**（防 DNS rebinding 授权窗口），**连接层将拒绝**该上游；\
+                 如确为内网上游请显式补 \"allow_private_ip\": true，否则改用固定内网地址",
+                h.id, h.addr, ips
+            ),
+            UpstreamCompatKind::UnresolvedMissingKey(e) => format!(
+                "上游 `{}`（{}）主机名无法解析（{e}）：无法预检 SSRF；启动不阻断，但连接层\
+                 运行时若解析到内网会拒绝 —— 内网上游请显式设置 `allow_private_ip=true`；\
+                 DNS 临时故障可用 `check-config --offline` 跳过本项",
+                h.id, h.addr
+            ),
+            UpstreamCompatKind::ExplicitDeny { resolved_private } => format!(
+                "上游 `{}`（{}）显式 `allow_private_ip=false`（解析到内网/保留 {:?}）：\
+                 已尊重显式拒绝，**连接层将拒绝**该上游（不会自动改为 true）",
+                h.id, h.addr, resolved_private
+            ),
+            UpstreamCompatKind::LegacyHostWithPort { embedded_port } => format!(
+                "上游 `{}` 的 host={:?} 含内嵌端口 :{embedded_port}（旧版 PUT 遗留）：\
+                 连接层会把它当 hostname 解析失败；请用 PUT /api/upstreams/{} 的 addr 归一回 \
+                 host+port，或编辑配置",
+                h.id, h.addr, h.id
+            ),
+        })
+        .collect();
+    if offline {
+        out.push(
+            "check-config --offline：已跳过主机名 DNS 预检（仅做字面量/IP/旧 host:port 判定）"
+                .to_string(),
+        );
+    }
+    out
+}
+
 /// **2.1.16（修复项 6）**：`ebpdns check-config` 的实现。返回进程退出码。
-fn run_check_config(path: Option<&std::path::Path>) -> i32 {
+///
+/// **2.3.0（P3-04）**：`offline=true` 时跳过主机名 DNS 预检（`check-config --offline`）。
+fn run_check_config(path: Option<&std::path::Path>, offline: bool) -> i32 {
     let p = resolve_cfg_path(path);
     let text = match std::fs::read_to_string(&p) {
         Ok(t) => t,
@@ -2635,8 +5348,19 @@ fn run_check_config(path: Option<&std::path::Path>) -> i32 {
     // 因此这里传 `state_dir = None` —— 见 `migrate_schema_at` 的文档。
     let (from, steps) = migrate_schema_at(&mut cfg, None);
     let (warn, err) = validate_schema(&cfg);
+    // **2.3.0（P3-03）**：按配置下发 NAT64 前缀，使连接层判据（`is_non_global_ip`）
+    // 在本次校验里与运行期一致；非法值已由 `validate_schema` 报 ERROR。
+    let _ = apply_nat64_prefixes(&cfg);
+    // **2.2.9（P3-06）/ 2.3.0（P3-04）**：连接层会拒绝的上游逐条 WARN（可 --offline 跳过 DNS）。
+    let mut warn = warn;
+    warn.extend(check_config_connection_warns(&cfg, offline));
     for s in &steps {
-        println!("MIGRATE: v{from} → v{CURRENT_CONFIG_VERSION}: {s}");
+        // **2.3.3（P3-03）**：v4 残留形态的归一不是版本迁移，不打印 "v4 → v4"。
+        if from < CURRENT_CONFIG_VERSION {
+            println!("MIGRATE: v{from} → v{CURRENT_CONFIG_VERSION}: {s}");
+        } else {
+            println!("MIGRATE: {s}");
+        }
     }
     for w in &warn {
         eprintln!("WARN: {w}");
@@ -2842,7 +5566,7 @@ fn run_migrate_config(
 ) -> i32 {
     if check_only {
         // 只做校验：与 `check-config` **完全同一条代码路径**（不重复实现）。
-        return run_check_config(path);
+        return run_check_config(path, false);
     }
     let p = resolve_cfg_path(path);
     let text = match std::fs::read_to_string(&p) {
@@ -2986,6 +5710,23 @@ fn run_migrate_config(
     // 上面那一步会把它补成生产路径 —— 于是配置从此指向 `/var/lib/ebpdns/state`，
     // 而真源/提交点在 `--state-dir` 给的那个目录里 ⇒ "写着 A、用着 B"。
     // 判据：只在"原本没有该键"时**覆盖**（配置里已有值 = 用户给的值，绝不改动）。
+    // **2.4.1（P3-01）**：`state_dir` 要写进 `config.json`（UTF-8 JSON）—— 非 UTF-8 的
+    // `--state-dir` 无法无损表示；2.4.0 用 `display()` 写成 U+FFFD ⇒ 下次启动指向不存在的
+    // 目录（“写着 A、用着 B”的静默错位）。只在“确实会落盘、且本次会写入该键”时 fail-closed。
+    if !effective_dry_run && !cfg_had_state_dir {
+        if let Some((d, _src)) = chosen.as_ref() {
+            if d.to_str().is_none() {
+                eprintln!(
+                    "ERROR: `state/` 目录不是合法 UTF-8（{}）⇒ 无法无损写入 config.json 的 \
+                     `state_dir`（JSON 只能承载 UTF-8）。**未改动任何文件**。\n\
+                     处理：① `--state-dir` 改用 UTF-8 路径；或 ② 先给配置显式写入一个 UTF-8 \
+                     的 `state_dir` 再重跑（迁移会把该值原样保留）。",
+                    d.display()
+                );
+                return MIGRATE_RC_CONFIG;
+            }
+        }
+    }
     let mut state_dir_steps: Vec<String> = Vec::new();
     let state_dir: PathBuf = match chosen.as_ref() {
         Some((d, src)) => {
@@ -3083,7 +5824,12 @@ fn run_migrate_config(
         println!("MIGRATE-SUMMARY missing_key_names: {}", missing.join(", "));
     }
     for s in &steps {
-        println!("MIGRATE: v{from} → v{ver}: {s}");
+        // **2.3.3（P3-03）**：v4 残留形态的归一不是版本迁移，不打印 "v4 → v4"。
+        if u64::from(from) < ver {
+            println!("MIGRATE: v{from} → v{ver}: {s}");
+        } else {
+            println!("MIGRATE: {s}");
+        }
     }
     // **2.1.22（验收要求：一行提示）**：迁移后规则真源的位置与形态。
     // **2.1.24**：报告模式（未落盘）下**不打**这一行 —— 它描述的是"这份配置会给服务什么样
@@ -3105,7 +5851,7 @@ fn run_migrate_config(
     if dry_run {
         println!(
             "migrate-config --dry-run：以上为将要补齐的内容（**未写任何文件**；正式执行会先备份到 {}.bak.<ts>）",
-            p.display()
+            bounded_cfg_path(&p).display()
         );
         return MIGRATE_RC_OK;
     }
@@ -3122,10 +5868,16 @@ fn run_migrate_config(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let bak = PathBuf::from(format!("{}.bak.{ts}", p.display()));
-    if let Err(e) = std::fs::copy(&p, &bak) {
+    let bak = migrate_config_backup_path(&p, ts);
+    // **2.3.8（P3-04）**：独占创建 + 不跟随符号链接（不再 `fs::copy` 覆盖既有回滚点）。
+    // **2.3.9（P2-01）**：备份路径对超长配置名做有界派生（不再 `ENAMETOOLONG`）。
+    if let Err(e) = write_migrate_config_backup(&p, &bak) {
         eprintln!(
-            "ERROR: 备份失败（未改动原文件）：{} → {}: {e}",
+            "ERROR: 备份失败（未改动原文件）：{} → {}: {e}\n\
+             提示：若提示 “File exists”（同一秒内重复执行），本命令**不覆盖**既有回滚点 —— \
+             请 1 秒后重试或先手工改名该 .bak 文件；若提示权限错误，请修好配置目录写权限；\
+             若仍提示 “File name too long”，请报告配置文件名长度（2.3.9 起备份/临时名应已\
+             有界派生，正常不应再出现）。",
             p.display(),
             bak.display()
         );
@@ -3134,7 +5886,7 @@ fn run_migrate_config(
     println!("MIGRATE-SUMMARY backup: {}", bak.display());
 
     let out = serde_json::to_vec_pretty(&cfg).unwrap_or_else(|_| b"{}".to_vec());
-    let tmp = PathBuf::from(format!("{}.tmp.{}", p.display(), std::process::id()));
+    let tmp = migrate_config_tmp_path(&p);
     if let Err(e) = std::fs::write(&tmp, &out) {
         eprintln!(
             "ERROR: 写临时文件失败（原文件未改动）：{}: {e}",
@@ -3480,16 +6232,42 @@ fn resolve_bind(host: &str, port: u16, key: &str) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
-fn apply_cli_overrides(cfg: &mut Value, args: &Args) {
+/// **2.3.4（P3-01）/ 2.3.5（P3-02）**：应用显式 CLI 覆盖，并返回**取值确实变化**的步骤。
+///
+/// 返回值用于两件事：① 让调用方把这些覆盖并入 [`StartupMigration::changed`]（CLI 覆盖
+/// 同样会被 state 首次提交写进 `config.json` ⇒ 必须先备份再写盘）；② 日志可归因。
+/// 与磁盘现值相同的覆盖**不算**变更（避免每次带同样参数重启都重复备份）。
+///
+/// **2.3.5（P3-02）**：比较的是 `serde_json::Value` —— **值与 JSON 类型同时比较**。
+/// 旧配置/旧前端把端口写成字符串 `"8353"` 时，`--api-port 8353` 的值没变但类型会被
+/// 改写成数字；2.3.4 只按数值比较 ⇒ `changed=false`、不备份。现在"字符串→数字"同样
+/// 算 changed（先备份、再由 state 首次提交写盘）；只有**值+类型都相同**才跳过。
+fn apply_cli_overrides(cfg: &mut Value, args: &Args) -> Vec<String> {
+    let mut steps: Vec<String> = Vec::new();
     if let Some(p) = args.dns_udp_port {
-        cfg["dns_port"] = json!(p);
+        let want = json!(p);
+        let cur = cfg.get("dns_port").cloned().unwrap_or(Value::Null);
+        if cur != want {
+            steps.push(format!("dns_port: {cur} → {p}"));
+            cfg["dns_port"] = want;
+        }
     }
     if let Some(p) = args.api_port {
-        cfg["api"]["port"] = json!(p);
+        let want = json!(p);
+        let cur = cfg["api"].get("port").cloned().unwrap_or(Value::Null);
+        if cur != want {
+            steps.push(format!("api.port: {cur} → {p}"));
+            cfg["api"]["port"] = want;
+        }
     }
     if let Some(h) = &args.api_host {
-        cfg["api"]["host"] = json!(h);
+        if cfg["api"].get("host").and_then(Value::as_str) != Some(h.as_str()) {
+            let old = cfg["api"].get("host").cloned().unwrap_or(Value::Null);
+            steps.push(format!("api.host: {old} → {h}"));
+            cfg["api"]["host"] = json!(h);
+        }
     }
+    steps
 }
 
 /// 配置 JSON → ResolverConfig（以默认值为基线；启动路径用）。
@@ -3959,15 +6737,13 @@ fn apply_cfg(rc: &mut ResolverConfig, cfg: &Value) {
                     .trim()
                     .to_ascii_lowercase();
                 // 端口：数字或数字字符串；缺省按协议给默认值（与 1.9.162 一致）。
+                // **2.3.2（P2-01）**：缺省值走 [`default_upstream_port`] —— 与兼容扫描 / overlay
+                // 的端口键**同源**，杜绝"WARN 说兼容、overlay 不命中"。
                 let port = obj
                     .get("port")
                     .and_then(v_u64)
                     .map(|p| p.clamp(1, 65535) as u16)
-                    .unwrap_or(match proto.as_str() {
-                        "doh" | "doh3" => 443,
-                        "dot" | "doq" => 853,
-                        _ => 53,
-                    });
+                    .unwrap_or_else(|| default_upstream_port(&proto));
                 Some(ebpdns_resolver::config::UpstreamCfg {
                     id: obj
                         .get("id")
@@ -5638,6 +8414,2086 @@ mod tests {
         assert_eq!(cfg, before);
     }
 
+    /// **2.3.0（P2-01）**：只有「缺 `allow_private_ip` 键 + 私网**字面量**」进入内存
+    /// overlay；显式 false / 公网 / 禁用 / 显式 true 一律不动，且 **cfg 逐字节不变**。
+    #[test]
+    fn compat_overlay_only_for_missing_key_private_literal() {
+        let cfg = json!({"upstreams": [
+            {"id": "local", "proto": "udp", "host": "127.0.0.1", "port": 53},
+            {"id": "lan", "proto": "udp", "addr": "10.1.2.3", "port": 53, "enabled": true},
+            {"id": "deny", "proto": "udp", "host": "192.168.1.1", "port": 53, "allow_private_ip": false},
+            {"id": "pub", "proto": "udp", "host": "8.8.8.8", "port": 53},
+            {"id": "off", "proto": "udp", "host": "192.168.2.1", "port": 53, "enabled": false},
+            {"id": "allowed", "proto": "udp", "host": "172.16.0.1", "port": 53, "allow_private_ip": true}
+        ]});
+        let before = cfg.clone();
+        let hits = scan_upstream_connection_compat(&cfg, Duration::from_millis(0), false);
+        let overlay = build_compat_overlay(&hits);
+        assert_eq!(overlay.len(), 2, "只应覆盖 local + lan：{hits:?}");
+        assert!(
+            hits.iter().any(
+                |h| h.id == "deny" && matches!(h.kind, UpstreamCompatKind::ExplicitDeny { .. })
+            ),
+            "显式 false 必须单独归类（只 WARN，不自动允许）：{hits:?}"
+        );
+        assert!(
+            !hits
+                .iter()
+                .any(|h| h.id == "pub" || h.id == "off" || h.id == "allowed"),
+            "公网/禁用/显式 true 不得产生命中：{hits:?}"
+        );
+        let mut rc = cfg_to_resolver(&cfg);
+        assert_eq!(overlay.apply(&mut rc, &cfg), 2);
+        assert_eq!(cfg, before, "overlay 只作用于 ResolverConfig，绝不改写 cfg");
+        let deny = rc.upstreams.iter().find(|u| u.id == "deny").unwrap();
+        assert!(!deny.allow_private_ip, "显式 false 必须保持拒绝");
+        let local = rc.upstreams.iter().find(|u| u.id == "local").unwrap();
+        assert!(local.allow_private_ip, "缺键 + 私网字面量进入 overlay");
+        let public = rc.upstreams.iter().find(|u| u.id == "pub").unwrap();
+        assert!(!public.allow_private_ip);
+        // 幂等：第二次 apply 不再计数（已放开的条目仍为 true）。
+        assert_eq!(overlay.apply(&mut rc, &cfg), 0);
+    }
+
+    /// **2.3.0（P2-01）**：启动期 overlay 在用户后来把键写成显式 false 时
+    /// **不得覆盖**（模拟热重载复用启动 overlay 的场景）。
+    #[test]
+    fn compat_overlay_never_overrides_explicit_false() {
+        let startup_cfg = json!({"upstreams": [
+            {"id": "local", "proto": "udp", "host": "127.0.0.1", "port": 53}
+        ]});
+        let hits = scan_upstream_connection_compat(&startup_cfg, Duration::from_millis(0), false);
+        let overlay = build_compat_overlay(&hits);
+        let after = json!({"upstreams": [
+            {"id": "local", "proto": "udp", "host": "127.0.0.1", "port": 53, "allow_private_ip": false}
+        ]});
+        let mut rc = cfg_to_resolver(&after);
+        assert_eq!(overlay.apply(&mut rc, &after), 0);
+        assert!(
+            !rc.upstreams[0].allow_private_ip,
+            "显式 false 必须压过启动期 overlay"
+        );
+        // host 变化同样不匹配（id 相同也不行）。
+        let moved = json!({"upstreams": [
+            {"id": "local", "proto": "udp", "host": "127.0.0.2", "port": 53}
+        ]});
+        let mut rc2 = cfg_to_resolver(&moved);
+        assert_eq!(overlay.apply(&mut rc2, &moved), 0);
+    }
+
+    /// **2.3.1（P3-01）**：主机名解析到私网 ⇒ 仅内存 overlay（2.3.0 的 "warn only" 已按
+    /// P3-01 恢复为 2.2.9 的自动兼容语义）；overlay **不修改 cfg**（磁盘/订阅刷新/PUT
+    /// 都不会因此写出 `allow_private_ip=true`）。
+    #[test]
+    fn resolved_private_hostname_is_warn_only() {
+        let cfg = json!({"upstreams": [
+            {"id": "lh", "proto": "udp", "host": "localhost", "port": 53}
+        ]});
+        let hits = scan_upstream_connection_compat(&cfg, Duration::from_millis(2_000), true);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(
+            matches!(
+                hits[0].kind,
+                UpstreamCompatKind::ResolvedPrivateMissingKey(_)
+            ),
+            "localhost 必须解析到私网并归为 ResolvedPrivateMissingKey：{:?}",
+            hits[0].kind
+        );
+        assert_eq!(
+            build_compat_overlay(&hits).len(),
+            1,
+            "2.3.1（P3-01）：解析到私网必须进入仅内存 overlay"
+        );
+        assert!(
+            cfg["upstreams"][0].get("allow_private_ip").is_none(),
+            "overlay 不得把 allow_private_ip 写进 cfg：{cfg}"
+        );
+    }
+
+    /// **2.3.0（P3-01）**：热重载路径（`resolve=false`）**完全不做 DNS** ——
+    /// 无法解析的主机名不产生 Unresolved 命中，也不会拖慢调用（锁内零 DNS）。
+    #[test]
+    fn reload_scan_has_no_dns_and_no_unresolved_noise() {
+        let cfg = json!({"upstreams": [
+            {"id": "nx", "proto": "udp", "host": "no-such-host-230.invalid", "port": 53}
+        ]});
+        let t0 = Instant::now();
+        let hits = scan_upstream_connection_compat(&cfg, Duration::from_millis(0), false);
+        assert!(hits.is_empty(), "热重载不得产生 DNS 命中：{hits:?}");
+        assert!(
+            t0.elapsed() < Duration::from_millis(300),
+            "热重载扫描必须是纯字面量判定（无 DNS 等待），实际 {:?}",
+            t0.elapsed()
+        );
+    }
+
+    /// **2.3.0（P3-01/P3-04）**：启动加载对**无法解析**的主机名**不阻断**、不自动允许。
+    #[test]
+    fn startup_scan_unresolvable_is_warn_only() {
+        let cfg = json!({"upstreams": [
+            {"id": "nx", "proto": "udp", "host": "no-such-host-229.invalid", "port": 53}
+        ]});
+        let hits = scan_upstream_connection_compat(&cfg, Duration::from_millis(1_500), true);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(matches!(
+            hits[0].kind,
+            UpstreamCompatKind::UnresolvedMissingKey(_)
+        ));
+        assert_eq!(build_compat_overlay(&hits).len(), 0);
+    }
+
+    /// **2.3.0（P3-05）**：旧 `host:port`（IPv4/hostname/[v6]:port）被识别为独立类别，
+    /// **不再当 hostname 做 DNS**（即使 resolve=true 也不会出现 Unresolved）。
+    #[test]
+    fn legacy_host_port_is_recognized_not_dns() {
+        let cfg = json!({"upstreams": [
+            {"id": "legacy4", "proto": "udp", "host": "1.1.1.1:53"},
+            {"id": "legacy6", "proto": "udp", "host": "[2001:db8::1]:53"},
+            {"id": "legacyname", "proto": "udp", "host": "dns.example.com:5353"}
+        ]});
+        let hits = scan_upstream_connection_compat(&cfg, Duration::from_millis(1_500), true);
+        assert_eq!(hits.len(), 3, "{hits:?}");
+        let ports: Vec<u16> = hits
+            .iter()
+            .map(|h| match h.kind {
+                UpstreamCompatKind::LegacyHostWithPort { embedded_port } => embedded_port,
+                ref other => panic!("{other:?} 必须是 LegacyHostWithPort"),
+            })
+            .collect();
+        assert_eq!(ports, vec![53, 53, 5353]);
+        assert!(
+            !hits
+                .iter()
+                .any(|h| matches!(h.kind, UpstreamCompatKind::UnresolvedMissingKey(_))),
+            "旧 host:port 不得再被当 hostname 解析（噪声源）：{hits:?}"
+        );
+        assert_eq!(split_legacy_host_port("8.8.8.8"), None, "纯 IP 不算");
+        assert_eq!(split_legacy_host_port("2001:db8::1"), None, "纯 v6 不算");
+        assert_eq!(
+            split_legacy_host_port("dns.example.com:0"),
+            None,
+            "端口 0 不算"
+        );
+    }
+
+    /// **2.3.0（P2-01）/ 2.3.1（P3-01/P3-05）**：overlay 必须真正传进 `ResolverConfig`
+    /// （连接层判据），且公网上游不被放开。
+    #[test]
+    fn compat_overlay_reaches_resolver_config() {
+        let cfg = json!({
+            "listen": {"udp": "127.0.0.1:0", "tcp": "127.0.0.1:0"},
+            "upstreams": [
+                {"id": "local", "proto": "udp", "host": "127.0.0.1", "port": 53},
+                {"id": "pub", "proto": "udp", "host": "8.8.8.8", "port": 53}
+            ]
+        });
+        let overlay = build_compat_overlay(&scan_upstream_connection_compat(
+            &cfg,
+            Duration::from_millis(0),
+            false,
+        ));
+        assert_eq!(overlay.len(), 1);
+        let mut rc = cfg_to_resolver(&cfg);
+        assert_eq!(overlay.apply(&mut rc, &cfg), 1);
+        let local = rc
+            .upstreams
+            .iter()
+            .find(|u| u.id == "local")
+            .expect("local upstream");
+        assert!(local.allow_private_ip, "overlay 必须进入 ResolverConfig");
+        let public = rc
+            .upstreams
+            .iter()
+            .find(|u| u.id == "pub")
+            .expect("pub upstream");
+        assert!(!public.allow_private_ip, "公网上游不得被放开");
+    }
+
+    /// **2.3.1（P3-01）**：缺 `allow_private_ip` 键 + **主机名解析到私网** ⇒ 恢复
+    /// 2.2.9 的**仅内存 overlay 自动兼容**（不写盘），显式 `false` 仍然只 WARN。
+    /// `check-config` 的说法必须与启动一致。
+    #[test]
+    fn p3_01_hostname_resolved_private_gets_memory_overlay() {
+        let cfg = json!({"upstreams": [
+            {"id": "hp", "proto": "udp", "host": "localhost", "port": 53}
+        ]});
+        let hits = scan_upstream_connection_compat(&cfg, Duration::from_millis(2_000), true);
+        assert!(
+            hits.iter()
+                .any(|h| matches!(h.kind, UpstreamCompatKind::ResolvedPrivateMissingKey(_))),
+            "localhost 必须解析到私网并命中：{hits:?}"
+        );
+        let overlay = build_compat_overlay(&hits);
+        assert_eq!(overlay.len(), 1, "P3-01：解析到私网也必须进入 overlay");
+        let mut rc = cfg_to_resolver(&cfg);
+        assert_eq!(overlay.apply(&mut rc, &cfg), 1);
+        assert!(rc.upstreams[0].allow_private_ip);
+
+        // 显式 false：尊重显式拒绝，overlay 不得包含、apply 不得放开。
+        let deny = json!({"upstreams": [
+            {"id": "hp", "proto": "udp", "host": "localhost", "port": 53,
+             "allow_private_ip": false}
+        ]});
+        let hits2 = scan_upstream_connection_compat(&deny, Duration::from_millis(2_000), true);
+        let overlay2 = build_compat_overlay(&hits2);
+        assert_eq!(overlay2.len(), 0, "显式 false 不得进入 overlay");
+        let mut rc2 = cfg_to_resolver(&deny);
+        assert_eq!(overlay2.apply(&mut rc2, &deny), 0);
+        assert!(!rc2.upstreams[0].allow_private_ip);
+
+        // check-config 必须说"启动会仅内存自动兼容"（与启动同源）。
+        let w = check_config_connection_warns(&cfg, false);
+        assert!(
+            w.iter().any(|x| x.contains("hp") && x.contains("仅内存")),
+            "check-config 文案必须与启动语义一致：{w:?}"
+        );
+    }
+
+    /// **2.3.1（P3-05）**：overlay 以 `host + port` 为稳定键 —— **无 id** 与**重复 id**
+    /// 的上游都能兼容，且显式 `false` 只作用于它自己那条（不误伤同 id 的另一条）。
+    #[test]
+    fn p3_05_overlay_handles_missing_and_duplicate_ids_without_cross_hit() {
+        let cfg = json!({"upstreams": [
+            {"proto": "udp", "host": "127.0.0.1", "port": 5301},
+            {"id": "dup", "proto": "udp", "host": "10.0.0.1", "port": 53},
+            {"id": "dup", "proto": "udp", "host": "10.0.0.2", "port": 53}
+        ]});
+        let overlay = build_compat_overlay(&scan_upstream_connection_compat(
+            &cfg,
+            Duration::from_millis(0),
+            false,
+        ));
+        assert_eq!(overlay.len(), 3, "无 id / 重复 id 都必须进入 overlay");
+        let mut rc = cfg_to_resolver(&cfg);
+        assert_eq!(overlay.apply(&mut rc, &cfg), 3);
+        assert!(rc.upstreams.iter().all(|u| u.allow_private_ip));
+
+        // 只给 10.0.0.2 显式 false：同 id 的 10.0.0.1 仍应被兼容，10.0.0.2 不得放开。
+        let cfg2 = json!({"upstreams": [
+            {"proto": "udp", "host": "127.0.0.1", "port": 5301},
+            {"id": "dup", "proto": "udp", "host": "10.0.0.1", "port": 53},
+            {"id": "dup", "proto": "udp", "host": "10.0.0.2", "port": 53,
+             "allow_private_ip": false}
+        ]});
+        let overlay2 = build_compat_overlay(&scan_upstream_connection_compat(
+            &cfg2,
+            Duration::from_millis(0),
+            false,
+        ));
+        let mut rc2 = cfg_to_resolver(&cfg2);
+        assert_eq!(overlay2.apply(&mut rc2, &cfg2), 2);
+        assert!(rc2.upstreams[0].allow_private_ip, "无 id 条目必须兼容");
+        assert!(rc2.upstreams[1].allow_private_ip, "10.0.0.1 仍是缺键");
+        assert!(!rc2.upstreams[2].allow_private_ip, "显式 false 不得被覆盖");
+        // 幂等：已放开的不会重复计数。
+        assert_eq!(overlay2.apply(&mut rc2, &cfg2), 0);
+    }
+
+    /// **2.3.2（P2-01）**：缺省端口只有**一个来源**（按协议），扫描/overlay/显式键集合/
+    /// `cfg_to_resolver` 共用 —— DoH/DoH3 缺 `port` 的私网上游必须让 overlay 命中，
+    /// 不允许再出现"WARN 说已兼容、连接层按 443 仍拒绝"。
+    #[test]
+    fn p2_01_doh_default_port_is_shared_by_scan_overlay_and_resolver() {
+        assert_eq!(default_upstream_port("doh"), 443);
+        assert_eq!(default_upstream_port("DoH3"), 443);
+        assert_eq!(default_upstream_port("dot"), 853);
+        assert_eq!(default_upstream_port("doq"), 853);
+        assert_eq!(default_upstream_port("udp"), 53);
+        assert_eq!(default_upstream_port("tcp"), 53);
+        assert_eq!(default_upstream_port("bogus"), 53);
+
+        for proto in ["doh", "doh3"] {
+            let cfg = json!({"upstreams": [
+                {"id": "priv", "proto": proto, "host": "127.0.0.1"} // 合法：不写 port
+            ]});
+            let hits = scan_upstream_connection_compat(&cfg, Duration::from_millis(0), false);
+            assert_eq!(hits.len(), 1, "{proto}: {hits:?}");
+            assert_eq!(
+                hits[0].port, 443,
+                "{proto}: 缺 port 的 DoH/DoH3 端口键必须是 443（与连接层同源）"
+            );
+            let mut rc = cfg_to_resolver(&cfg);
+            assert_eq!(rc.upstreams[0].port, 443, "{proto}: 连接层端口");
+            let overlay = build_compat_overlay(&hits);
+            assert_eq!(overlay.apply(&mut rc, &cfg), 1, "{proto}: overlay 必须命中");
+            assert!(rc.upstreams[0].allow_private_ip);
+            let warns = check_config_connection_warns(&cfg, true);
+            assert!(
+                warns
+                    .iter()
+                    .any(|w| w.contains("priv") && w.contains("仅内存")),
+                "{proto}: check-config 必须与启动同结论：{warns:?}"
+            );
+        }
+
+        // 显式端口行为不变（DoH 非默认端口）。
+        let explicit = json!({"upstreams": [
+            {"id": "e", "proto": "doh", "host": "10.0.0.1", "port": 44443}
+        ]});
+        let hits = scan_upstream_connection_compat(&explicit, Duration::from_millis(0), false);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].port, 44443, "显式 port 必须原样使用");
+        let mut rc = cfg_to_resolver(&explicit);
+        assert_eq!(rc.upstreams[0].port, 44443);
+        assert_eq!(build_compat_overlay(&hits).apply(&mut rc, &explicit), 1);
+    }
+
+    /// **2.3.2（P3-03）/ 2.3.3（P3-02）**：只有**本地名**（无点单标签 / `.local` / `.lan` /
+    /// `.internal` / `.home.arpa` / `.localhost`）解析到私网才进入 overlay；公网 FQDN 只
+    /// WARN（不 overlay，防 rebinding）。
+    #[test]
+    fn p3_03_only_local_names_get_private_overlay() {
+        for host in [
+            "localhost",
+            "LOCALHOST",
+            "localhost.",
+            "intranet",
+            "printer.local",
+            "dns.lan",
+            "x.internal",
+            "router.home.arpa",
+            "a.b.home.arpa",
+            // **2.3.3（P3-02）**：RFC 6761 的 `.localhost` 后缀。
+            "foo.localhost",
+            "dns.localhost.",
+            "APP.LOCALHOST",
+        ] {
+            assert!(is_local_upstream_hostname(host), "{host} 必须判定为本地名");
+        }
+        for host in [
+            "rebind.example",
+            "example.com",
+            "foo.local.evil.com",
+            "localhost.example",
+            "a.lan.example",
+            // 只有**后缀** `.localhost` 才算；`foo.localhost.evil.com` 不是。
+            "foo.localhost.evil.com",
+            "",
+        ] {
+            assert!(!is_local_upstream_hostname(host), "{host:?} 不是本地名");
+        }
+
+        let ips = vec!["127.0.0.1".parse().unwrap()];
+        assert!(matches!(
+            classify_resolved_private("localhost", ips.clone()),
+            UpstreamCompatKind::ResolvedPrivateMissingKey(_)
+        ));
+        assert!(matches!(
+            classify_resolved_private("rebind.example", ips.clone()),
+            UpstreamCompatKind::PublicResolvedPrivateMissingKey(_)
+        ));
+
+        // overlay 只收本地名；公网 FQDN 即便解析到私网也不得被自动允许。
+        let hits = vec![
+            UpstreamCompatHit {
+                index: 0,
+                id: "lh".into(),
+                addr: "localhost".into(),
+                port: 53,
+                kind: classify_resolved_private("localhost", ips.clone()),
+            },
+            UpstreamCompatHit {
+                index: 1,
+                id: "rb".into(),
+                addr: "rebind.example".into(),
+                port: 53,
+                kind: classify_resolved_private("rebind.example", ips.clone()),
+            },
+        ];
+        assert_eq!(
+            build_compat_overlay(&hits).len(),
+            1,
+            "只有本地名进入 overlay"
+        );
+        let cfg = json!({"upstreams": [
+            {"id": "lh", "proto": "udp", "host": "localhost", "port": 53},
+            {"id": "rb", "proto": "udp", "host": "rebind.example", "port": 53}
+        ]});
+        let mut rc = cfg_to_resolver(&cfg);
+        assert_eq!(build_compat_overlay(&hits).apply(&mut rc, &cfg), 1);
+
+        // **2.3.3（P3-02）**：`foo.localhost` 必须与 `localhost` 同结论 —— 本地名 ⇒ overlay
+        // 命中且 `allow_private_ip` 被放开；公网 FQDN 仍只 WARN、不 overlay。
+        assert!(matches!(
+            classify_resolved_private("foo.localhost", ips.clone()),
+            UpstreamCompatKind::ResolvedPrivateMissingKey(_)
+        ));
+        let p3_02_cfg = json!({"upstreams": [
+            {"id": "lh", "proto": "udp", "host": "foo.localhost", "port": 53},
+            {"id": "rb", "proto": "udp", "host": "rebind.example", "port": 53}
+        ]});
+        let p3_02_hits = vec![
+            UpstreamCompatHit {
+                index: 0,
+                id: "lh".into(),
+                addr: "foo.localhost".into(),
+                port: 53,
+                kind: classify_resolved_private("foo.localhost", ips.clone()),
+            },
+            UpstreamCompatHit {
+                index: 1,
+                id: "rb".into(),
+                addr: "rebind.example".into(),
+                port: 53,
+                kind: classify_resolved_private("rebind.example", ips.clone()),
+            },
+        ];
+        let overlay = build_compat_overlay(&p3_02_hits);
+        assert_eq!(overlay.len(), 1, "foo.localhost 必须进入 overlay（P3-02）");
+        let mut rc = cfg_to_resolver(&p3_02_cfg);
+        assert_eq!(overlay.apply(&mut rc, &p3_02_cfg), 1);
+        assert!(
+            rc.upstreams[0].allow_private_ip,
+            "foo.localhost 必须被自动兼容（P3-02）"
+        );
+        assert!(!rc.upstreams[1].allow_private_ip, "公网 FQDN 仍不得放开");
+    }
+
+    /// **2.3.3（P3-03）**：列出 `dir` 下所有启动备份文件名（排序，便于断言）。
+    fn startup_backups(dir: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("config.json.bak."))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// 造一份"已符合 v4 形状"的完整配置（`default_config()` + 运行期路径键 + 文件落盘）。
+    fn write_complete_v4_config(root: &std::path::Path) -> (Value, std::path::PathBuf, Vec<u8>) {
+        let cfg_path = root.join("config.json");
+        let mut cfg = default_config();
+        cfg["rule_local_file"] = json!(root.join("rules_local.json").display().to_string());
+        cfg["rule_sub_file"] = json!(root.join("rules_sub.json").display().to_string());
+        let bytes = serde_json::to_vec_pretty(&cfg).unwrap();
+        std::fs::write(&cfg_path, &bytes).unwrap();
+        (cfg, cfg_path, bytes)
+    }
+
+    /// **2.3.3（P3-03）**：已是 v4 但残留旧 `host:port` ⇒ 每次启动都**幂等归一**，并在
+    /// 归一前生成 `config.json.bak.v4-<ts>`；归一后（模拟 state 首次提交）再启动 ⇒
+    /// 0 变更、0 新备份。
+    #[test]
+    fn p3_03_v4_legacy_host_port_normalized_and_backed_up() {
+        let root = mig_tmp("p303-v4hp");
+        let (mut cfg, cfg_path, _original) = write_complete_v4_config(&root);
+        cfg["upstreams"] = json!([
+            {"id": "legacy", "name": "legacy", "proto": "udp",
+             "host": "1.1.1.1:53", "port": 53, "enabled": true, "group": "domestic"}
+        ]);
+        let bytes = serde_json::to_vec_pretty(&cfg).unwrap();
+        std::fs::write(&cfg_path, &bytes).unwrap();
+
+        let report = migrate_cfg(&mut cfg, Some(&cfg_path));
+        assert_eq!(report.from, 4, "来源版本必须仍是 4");
+        assert!(!report.schema_migrated, "v4 不涉及 schema 版本迁移");
+        assert!(report.changed, "v4 残留 host:port 属于启动期变更");
+        assert_eq!(cfg["config_version"], json!(4));
+        assert_eq!(cfg["upstreams"][0]["host"], json!("1.1.1.1"));
+        assert_eq!(cfg["upstreams"][0]["port"], json!(53));
+        assert!(
+            report.steps.iter().any(|s| s.contains("归一化上游")),
+            "归一步骤必须可见：{:?}",
+            report.steps
+        );
+
+        backup_config_before_startup_migration(Some(&cfg_path), &report);
+        let baks = startup_backups(&root);
+        assert_eq!(baks.len(), 1, "v4 残留形态必须产生备份：{baks:?}");
+        assert!(
+            baks[0].starts_with("config.json.bak.v4-"),
+            "非 schema 变更的备份名必须是 .bak.v4-<ts>：{baks:?}"
+        );
+        assert_eq!(
+            std::fs::read(root.join(&baks[0])).unwrap(),
+            bytes,
+            "备份必须是归一前的原始字节"
+        );
+
+        // state 首次提交会把归一结果写盘 ⇒ 再次启动无变更、无新备份。
+        std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+        let again = migrate_cfg(&mut cfg, Some(&cfg_path));
+        assert!(!again.changed, "已归一后不得再算变更：{:?}", again.steps);
+        backup_config_before_startup_migration(Some(&cfg_path), &again);
+        assert_eq!(startup_backups(&root).len(), 1, "无变更不得新增备份");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.3（P3-03）**：已是 v4 但缺 `api.trusted_proxies` / 缺默认顶层键 ⇒
+    /// `migrate_cfg` 补齐（纳入变更检测）并生成 `.bak.v4-<ts>`；备份失败路径 fail-closed
+    /// （由 `backup_config_before_startup_migration` 的 `exit(2)` 保证，无法在进程内单测）。
+    #[test]
+    fn p3_03_v4_missing_trusted_proxies_and_default_keys_are_backed_up() {
+        let root = mig_tmp("p303-v4tp");
+        let (mut cfg, cfg_path, _) = write_complete_v4_config(&root);
+        cfg["api"]
+            .as_object_mut()
+            .unwrap()
+            .remove("trusted_proxies");
+        cfg.as_object_mut().unwrap().remove("neg_ttl_max");
+        let bytes = serde_json::to_vec_pretty(&cfg).unwrap();
+        std::fs::write(&cfg_path, &bytes).unwrap();
+
+        let report = migrate_cfg(&mut cfg, Some(&cfg_path));
+        assert!(report.changed);
+        assert_eq!(report.from, 4);
+        assert!(
+            report.steps.iter().any(|s| s.contains("trusted_proxies")),
+            "v4 缺子键必须补：{:?}",
+            report.steps
+        );
+        assert!(
+            !report.steps.iter().any(|s| s.contains("v3→v4")),
+            "v4 形状归一不得再打印 v3→v4 前缀（2.3.4 / P3-03）：{:?}",
+            report.steps
+        );
+        assert_eq!(cfg["api"]["trusted_proxies"], json!([]));
+        assert_eq!(cfg["neg_ttl_max"], json!(300), "缺默认顶层键必须补齐");
+        assert!(report.added_top_level >= 1, "{report:?}");
+
+        backup_config_before_startup_migration(Some(&cfg_path), &report);
+        let baks = startup_backups(&root);
+        assert_eq!(baks.len(), 1, "{baks:?}");
+        assert!(baks[0].starts_with("config.json.bak.v4-"), "{baks:?}");
+        assert_eq!(std::fs::read(root.join(&baks[0])).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.3（P3-03）**：v3 正常迁移仍然备份为 `.bak.v3-<ts>`（2.3.2 行为不回归），
+    /// 内容为迁移前原字节，迁移后 `config_version=4` 且补 `api.trusted_proxies`。
+    #[test]
+    fn p3_03_v3_migration_still_backs_up_with_source_version() {
+        let root = mig_tmp("p303-v3");
+        let (mut cfg, cfg_path, _) = write_complete_v4_config(&root);
+        cfg["config_version"] = json!(3);
+        cfg["api"]
+            .as_object_mut()
+            .unwrap()
+            .remove("trusted_proxies");
+        let bytes = serde_json::to_vec_pretty(&cfg).unwrap();
+        std::fs::write(&cfg_path, &bytes).unwrap();
+
+        let report = migrate_cfg(&mut cfg, Some(&cfg_path));
+        assert_eq!(report.from, 3);
+        assert!(report.schema_migrated);
+        assert!(report.changed);
+        assert_eq!(cfg["config_version"], json!(4));
+        assert_eq!(cfg["api"]["trusted_proxies"], json!([]));
+
+        backup_config_before_startup_migration(Some(&cfg_path), &report);
+        let baks = startup_backups(&root);
+        assert_eq!(baks.len(), 1, "{baks:?}");
+        assert!(
+            baks[0].starts_with("config.json.bak.v3-"),
+            "schema 迁移必须用来源版本命名：{baks:?}"
+        );
+        assert_eq!(std::fs::read(root.join(&baks[0])).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.3（P3-03）**：无变更 ⇒ 不产生备份；同一份待迁移内容（`state_persist=false`
+    /// 导致配置不落盘）重复启动 ⇒ 也不重复刷备份（内容相同即跳过）。
+    #[test]
+    fn p3_03_no_change_no_backup_and_repeat_startup_no_duplicate() {
+        let root = mig_tmp("p303-nochange");
+        let (mut cfg, cfg_path, _) = write_complete_v4_config(&root);
+        // 模拟 state 首次提交后的形状：v3+ 持久化写者会删掉 `config.json.rules` 镜像键。
+        cfg.as_object_mut().unwrap().remove("rules");
+        let bytes = serde_json::to_vec_pretty(&cfg).unwrap();
+        std::fs::write(&cfg_path, &bytes).unwrap();
+        let report = migrate_cfg(&mut cfg, Some(&cfg_path));
+        assert!(
+            !report.changed,
+            "完整 v4 配置不得算变更：{:?}",
+            report.steps
+        );
+        assert!(
+            cfg.get("rules").is_none(),
+            "`rules` 镜像键不得在启动补键时被补回（否则每次启动都算变更、重复备份）"
+        );
+        backup_config_before_startup_migration(Some(&cfg_path), &report);
+        assert!(
+            startup_backups(&root).is_empty(),
+            "无变更不得产生任何备份：{:?}",
+            startup_backups(&root)
+        );
+
+        // 写一份"带 host:port 的待迁移配置"到磁盘；模拟 state_persist=false：它不会被写回。
+        let mut pending = cfg.clone();
+        pending["upstreams"] = json!([
+            {"id": "legacy", "proto": "udp", "host": "dns.example.com:5353", "port": 53}
+        ]);
+        let pending_bytes = serde_json::to_vec_pretty(&pending).unwrap();
+        std::fs::write(&cfg_path, &pending_bytes).unwrap();
+
+        let r1 = migrate_cfg(&mut pending, Some(&cfg_path));
+        assert!(r1.changed);
+        backup_config_before_startup_migration(Some(&cfg_path), &r1);
+        assert_eq!(startup_backups(&root).len(), 1);
+
+        // 第二次启动：配置字节未变 ⇒ 检测到同样的变更，但已有逐字节相同的备份 ⇒ 跳过。
+        let mut pending2 = cfg.clone();
+        pending2["upstreams"] = json!([
+            {"id": "legacy", "proto": "udp", "host": "dns.example.com:5353", "port": 53}
+        ]);
+        let r2 = migrate_cfg(&mut pending2, Some(&cfg_path));
+        assert!(r2.changed, "配置未落盘 ⇒ 第二次启动仍检测到变更");
+        backup_config_before_startup_migration(Some(&cfg_path), &r2);
+        assert_eq!(
+            startup_backups(&root).len(),
+            1,
+            "同一份待迁移内容不得重复刷备份：{:?}",
+            startup_backups(&root)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.4（P3-01）**：v4 + `cache_size` 越界 ⇒ 夹取**纳入 changed**、写前备份原文件；
+    /// 无越界 ⇒ 不备份、不算变更（与 2.3.3 行为一致）。
+    #[test]
+    fn p3_01_clamp_is_part_of_changed_and_backed_up() {
+        let root = mig_tmp("p301-clamp");
+        let (mut cfg, cfg_path, _) = write_complete_v4_config(&root);
+        cfg["cache_size"] = json!(999_999_999_u64);
+        let bytes = serde_json::to_vec_pretty(&cfg).unwrap();
+        std::fs::write(&cfg_path, &bytes).unwrap();
+
+        let report = migrate_cfg(&mut cfg, Some(&cfg_path));
+        assert_eq!(report.from, 4);
+        assert!(!report.schema_migrated, "夹取不是 schema 版本迁移");
+        assert_eq!(report.clamped, 1, "越界键必须计入 clamped：{report:?}");
+        assert!(report.changed, "夹取必须进入 changed 判据（否则没有备份）");
+        assert_eq!(cfg["cache_size"], json!(4_194_304_u64), "必须夹到上界");
+
+        backup_config_before_startup_migration(Some(&cfg_path), &report);
+        let baks = startup_backups(&root);
+        assert_eq!(baks.len(), 1, "越界夹取必须产生备份：{baks:?}");
+        assert!(baks[0].starts_with("config.json.bak.v4-"), "{baks:?}");
+        assert_eq!(
+            std::fs::read(root.join(&baks[0])).unwrap(),
+            bytes,
+            "备份必须是夹取前的原始字节（可回滚）"
+        );
+        assert_eq!(
+            std::fs::read(&cfg_path).unwrap(),
+            bytes,
+            "备份阶段仍不得改写磁盘（真正写盘由 state 首次提交完成）"
+        );
+
+        // 反向：无越界 ⇒ 0 备份、0 变更。
+        let root2 = mig_tmp("p301-noclamp");
+        let (mut cfg2, cfg2_path, _) = write_complete_v4_config(&root2);
+        let clean = migrate_cfg(&mut cfg2, Some(&cfg2_path));
+        assert_eq!(clean.clamped, 0, "{:?}", clean.steps);
+        assert!(!clean.changed, "无越界不得算变更：{:?}", clean.steps);
+        backup_config_before_startup_migration(Some(&cfg2_path), &clean);
+        assert!(
+            startup_backups(&root2).is_empty(),
+            "无越界不得产生备份：{:?}",
+            startup_backups(&root2)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    /// **2.3.4（P3-04）**：同一秒内两份**内容不同**的启动备份不得互相覆盖
+    /// （`O_EXCL` 独占创建 + 序号重试），两份内容都能回滚；相同内容仍只留一份。
+    #[test]
+    fn p3_04_same_second_backups_are_unique_and_rollbackable() {
+        let root = mig_tmp("p304-uniq");
+        std::fs::create_dir_all(&root).unwrap();
+        let src = root.join("config.json");
+        let base = backup_bak_base(&src, "v4");
+        let ts = 1_760_000_000_u64;
+
+        std::fs::write(&src, b"{\"generation\":1}").unwrap();
+        let b1 = create_unique_startup_backup(&src, &base, ts).unwrap();
+        std::fs::write(&src, b"{\"generation\":2}").unwrap();
+        let b2 = create_unique_startup_backup(&src, &base, ts).unwrap();
+        assert_ne!(b1, b2, "同秒两份不同内容必须落到不同文件：{b1:?} / {b2:?}");
+        assert!(
+            b1.to_string_lossy().ends_with(&format!("-{ts}")),
+            "首份保持原命名：{b1:?}"
+        );
+        assert!(
+            b2.to_string_lossy().ends_with(&format!("-{ts}-1")),
+            "冲突份追加序号：{b2:?}"
+        );
+        assert_eq!(std::fs::read(&b1).unwrap(), b"{\"generation\":1}");
+        assert_eq!(std::fs::read(&b2).unwrap(), b"{\"generation\":2}");
+        assert_eq!(startup_backups(&root).len(), 2, "两份备份必须同时存在");
+
+        // 相同内容：已有逐字节相同的备份 ⇒ 第二次启动不再新增（find_identical 去重）。
+        let report = StartupMigration {
+            from: 4,
+            changed: true,
+            ..Default::default()
+        };
+        std::fs::write(&src, b"{\"generation\":3}").unwrap();
+        backup_config_before_startup_migration(Some(&src), &report);
+        backup_config_before_startup_migration(Some(&src), &report);
+        assert_eq!(
+            startup_backups(&root).len(),
+            3,
+            "相同内容只留一份：{:?}",
+            startup_backups(&root)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /* ===================================================================== */
+    /* 2.3.5 · P3-01（启动备份权限/持久化 fail-closed）                        */
+    /* ===================================================================== */
+
+    /// 测试辅助：文件的权限位（低 9 位）。
+    fn mode_of(p: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).expect("metadata").permissions().mode() & 0o777
+    }
+
+    /// 测试辅助：设置权限位。
+    fn set_mode(p: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    /// 测试辅助：在临时目录里创建 FIFO（P2-05 的夹具）。
+    fn make_fifo(p: &std::path::Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).expect("CString");
+        // SAFETY: `c` 是有效的 NUL 结尾路径；mode 只含权限位。
+        let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo 失败: {}", std::io::Error::last_os_error());
+    }
+
+    /// 测试辅助：对目录持独占 `flock`（P3-05 并发启动）。
+    fn hold_dir_lock(dir: &std::path::Path) -> std::fs::File {
+        use std::os::unix::io::AsRawFd;
+        let f = std::fs::File::open(dir).expect("open dir");
+        // SAFETY: `f` 由调用者持有到测试结束；flock 只读 fd。
+        let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(rc, 0, "flock 失败: {}", std::io::Error::last_os_error());
+        f
+    }
+
+    /// 测试辅助：在独立线程里跑 `f`，超时即判定"挂起"（P2-05 回归的 fail-fast 版本）。
+    fn with_timeout<T, F>(secs: u64, f: F) -> Option<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(secs)).ok()
+    }
+
+    /// **2.3.5（P3-01）**：备份必须**创建即窄权限** —— 源 0640 ⇒ 备份 0640；
+    /// 源过宽（0644/0666）⇒ 备份仍不宽于 0640；含 token 的备份永远不是 world-readable。
+    #[test]
+    fn p3_01_backup_permissions_are_narrow_and_match_source() {
+        let root = mig_tmp("p301-perm");
+        let src = root.join("config.json");
+        let token_json = br#"{"api":{"token":"s3cr3t-token-value"},"dns_port":5353}"#;
+        std::fs::write(&src, token_json).unwrap();
+
+        // ① 源 0640（安装脚本设定的生产值）⇒ 备份 0640。
+        set_mode(&src, 0o640);
+        let b1 = create_unique_startup_backup(&src, &backup_bak_base(&src, "v4"), 1_760_000_100)
+            .unwrap();
+        assert_eq!(mode_of(&b1), 0o640, "源 0640 ⇒ 备份 0640");
+        assert_eq!(
+            mode_of(&b1) & 0o007,
+            0,
+            "含 token 的备份不得 world-readable（2.3.4 默认 0644 的缺陷）"
+        );
+        assert_eq!(std::fs::read(&b1).unwrap(), token_json);
+
+        // ② 源 0666（历史遗留的过宽权限）⇒ 备份也不得宽于 0640。
+        set_mode(&src, 0o666);
+        let b2 = create_unique_startup_backup(&src, &backup_bak_base(&src, "v4"), 1_760_000_101)
+            .unwrap();
+        assert_eq!(mode_of(&b2), 0o640, "源 0666 必须收窄到 0640");
+
+        // ③ 源 0600 ⇒ 备份 0600（不复制组/other 位）。
+        set_mode(&src, 0o600);
+        let b3 = create_unique_startup_backup(&src, &backup_bak_base(&src, "v4"), 1_760_000_102)
+            .unwrap();
+        assert_eq!(mode_of(&b3), 0o600, "源 0600 ⇒ 备份 0600");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.5（P3-01）**：`set_permissions` 失败必须 **fail-closed** —— 返回 Err、
+    /// 删除半成品备份（2.3.4 用 `let _` 忽略 ⇒ 备份可能永久 0644 且函数仍返回 Ok）。
+    #[test]
+    fn p3_01_set_permissions_failure_is_fail_closed() {
+        let root = mig_tmp("p301-chmodfail");
+        let src = root.join("config.json");
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o640);
+
+        crate::test_hooks::set_fail_set_permissions(true);
+        let r = create_unique_startup_backup(&src, &backup_bak_base(&src, "v4"), 1_760_000_200);
+        crate::test_hooks::set_fail_set_permissions(false);
+        let e = r.expect_err("set_permissions 失败必须返回 Err（fail-closed）");
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+        assert!(
+            startup_backups(&root).is_empty(),
+            "失败必须删除半成品：{:?}",
+            startup_backups(&root)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.6（P3-01）**：目录 fsync 失败**不再 fail-closed** —— 备份仍在、只 WARN。
+    /// 2.3.5 在 FUSE/NFS/只读目录上会因此拒绝启动（systemd 每 2 s 重启一次）。
+    #[test]
+    fn p3_01_dir_fsync_failure_is_nonfatal() {
+        let root = mig_tmp("p301-dirfsync");
+        let src = root.join("config.json");
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o600);
+
+        crate::test_hooks::set_fail_dir_fsync(true);
+        let r = create_unique_startup_backup(&src, &backup_bak_base(&src, "v4"), 1_760_000_300);
+        crate::test_hooks::set_fail_dir_fsync(false);
+        let bak = r.expect("目录 fsync 失败只 WARN，备份必须保留且函数返回 Ok");
+        assert_eq!(mode_of(&bak), 0o600, "备份权限仍必须正确");
+        assert_eq!(std::fs::read(&bak).unwrap(), br#"{"api":{"token":"tok"}}"#);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.6（P3-01）**：目录 fsync 的 errno 白名单 = 22/38/95；**45 必须剔除**
+    /// （Linux 上 45 是废弃的 EL2NSYNC，不是 ENOTSUP）。
+    #[test]
+    fn p3_01_unsupported_dir_fsync_errno_whitelist() {
+        for code in [22, 38, 95] {
+            assert!(
+                is_unsupported_dir_fsync(&std::io::Error::from_raw_os_error(code)),
+                "errno {code} 必须视为“文件系统不支持目录 fsync”"
+            );
+        }
+        for code in [45, 13, 30, 2] {
+            assert!(
+                !is_unsupported_dir_fsync(&std::io::Error::from_raw_os_error(code)),
+                "errno {code} 不得被误判为“不支持”（45=EL2NSYNC / 13=EACCES / 30=EROFS / 2=ENOENT）"
+            );
+        }
+    }
+
+    /// **2.3.5（P3-01）**：`--config config.json`（纯文件名、无目录成分）的父目录是空路径；
+    /// 目录 fsync 必须按 `.` 处理，**不得**因 `File::open("")` ENOENT 而拒绝启动。
+    #[test]
+    fn p3_01_sync_parent_dir_handles_bare_relative_filename() {
+        sync_parent_dir(Path::new("config.json"))
+            .expect("纯文件名配置的父目录必须按 `.` 处理（不得 ENOENT）");
+    }
+
+    /// **2.3.6（P2-01/P2-03）**：启动时**无条件**（不看 changed/label/内容）收窄目录下
+    /// **全部严格匹配的产品备份**；非产品文件（`.bak.evil`、`.bak.v4-abc`、`.bakx`、
+    /// `config.json.other`）与目录一律不动。
+    #[test]
+    fn p2_01_all_strict_product_backups_are_hardened_without_changed() {
+        let root = mig_tmp("p201-harden");
+        let src = root.join("config.json");
+        std::fs::write(&src, b"{\"api\":{\"token\":\"tok\"}}").unwrap();
+        set_mode(&src, 0o640);
+        let products = [
+            ("config.json.bak.v4-1", 0o666),
+            ("config.json.bak.v3-2", 0o644),
+            ("config.json.bak.v4-3-1", 0o666),
+            // migrate-config 的写前备份（同为产品命名、同含 token）
+            ("config.json.bak.3", 0o644),
+        ];
+        for (name, mode) in products {
+            let p = root.join(name);
+            std::fs::write(&p, b"{\"old\":1}").unwrap();
+            set_mode(&p, mode);
+        }
+        let lookalikes = [
+            "config.json.bak.evil",
+            "config.json.bak.v4-abc",
+            "config.json.bakx",
+            "config.json.other",
+            // **2.3.7（P3-01）**：migrate-config 只写纯 `<ts>`；`<ts>-<seq>` 是用户自建备份，
+            // 2.3.6 的 `is_timestamp_suffix` 误把它当产品备份（chmod/隔离用户文件）。
+            "config.json.bak.20240101-1",
+        ];
+        for name in lookalikes {
+            let p = root.join(name);
+            std::fs::write(&p, b"{\"old\":1}").unwrap();
+            set_mode(&p, 0o666);
+        }
+        let subdir = root.join("config.json.bak.v4-9");
+        std::fs::create_dir(&subdir).unwrap();
+        set_mode(&subdir, 0o777);
+
+        let stats = harden_startup_backup_permissions(Some(&src));
+
+        for (name, _) in products {
+            assert_eq!(mode_of(&root.join(name)), 0o640, "{name} 必须收窄到 0640");
+        }
+        assert_eq!(stats.hardened, 4, "{stats:?}");
+        assert_eq!(stats.skipped_non_regular, 1, "目录必须被跳过：{stats:?}");
+        for name in lookalikes {
+            assert_eq!(
+                mode_of(&root.join(name)),
+                0o666,
+                "{name} 不是产品备份，不得改动"
+            );
+        }
+        assert_eq!(mode_of(&subdir), 0o777, "同名目录不得 chmod");
+        assert!(subdir.is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.6（P2-01）**：同一内容的多份备份**全部**处理（2.3.5 只处理 sort 后最后一份）。
+    #[test]
+    fn p2_01_repeated_identical_backups_are_all_narrowed() {
+        let root = mig_tmp("p201-dup");
+        let src = root.join("config.json");
+        let data = br#"{"api":{"token":"tok"}}"#;
+        std::fs::write(&src, data).unwrap();
+        set_mode(&src, 0o640);
+        for ts in [100u64, 101, 102] {
+            let p = root.join(format!("config.json.bak.v4-{ts}"));
+            std::fs::write(&p, data).unwrap();
+            set_mode(&p, 0o644);
+        }
+        let stats = harden_startup_backup_permissions(Some(&src));
+        assert_eq!(stats.hardened, 3, "{stats:?}");
+        for ts in [100, 101, 102] {
+            assert_eq!(
+                mode_of(&root.join(format!("config.json.bak.v4-{ts}"))),
+                0o640,
+                "重复内容备份 {ts} 也必须收窄"
+            );
+        }
+        let hit = find_identical_startup_backup(&src, "v4").unwrap();
+        assert!(hit.is_some(), "同内容备份仍应被 find_identical 命中");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.6（P2-05）**：FIFO 备份必须被**快速跳过**，`harden` / `find_identical` 都不得阻塞。
+    #[test]
+    fn p2_05_fifo_backup_is_skipped_without_blocking() {
+        let root = mig_tmp("p205-fifo");
+        let src = root.join("config.json");
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o640);
+        let fifo = root.join("config.json.bak.v4-1700000000");
+        make_fifo(&fifo);
+
+        let stats = with_timeout(10, {
+            let src = src.clone();
+            move || harden_startup_backup_permissions(Some(&src))
+        })
+        .expect("harden 在读 FIFO 时挂起（P2-05 回归）");
+        assert_eq!(stats.skipped_non_regular, 1, "{stats:?}");
+        assert!(fifo.exists(), "FIFO 不得被删除/移动");
+
+        let hit = with_timeout(10, {
+            let src = src.clone();
+            move || find_identical_startup_backup(&src, "v4")
+        })
+        .expect("find_identical 在读 FIFO 时挂起（P2-05 回归）");
+        assert!(hit.unwrap().is_none(), "FIFO 不得被当作备份内容命中");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.6（P2-05/P3-03）**：符号链接与硬链接都必须跳过 —— 不 chmod 链接目标、
+    /// 不把权限穿透到目录外的同 inode 文件。
+    #[test]
+    fn p2_05_symlink_and_hardlink_backups_are_skipped() {
+        let root = mig_tmp("p205-link");
+        let src = root.join("config.json");
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o640);
+        let outside = root.join("outside-token");
+        std::fs::write(&outside, br#"{"api":{"token":"outside"}}"#).unwrap();
+        set_mode(&outside, 0o644);
+
+        std::os::unix::fs::symlink(&outside, root.join("config.json.bak.v4-1")).unwrap();
+        std::fs::hard_link(&outside, root.join("config.json.bak.v4-2")).unwrap();
+
+        let stats = harden_startup_backup_permissions(Some(&src));
+        assert_eq!(stats.skipped_symlink, 1, "{stats:?}");
+        assert_eq!(stats.skipped_hardlink, 1, "{stats:?}");
+        assert_eq!(
+            mode_of(&outside),
+            0o644,
+            "链接目标/同 inode 文件不得被 chmod"
+        );
+        assert_eq!(
+            mode_of(&root.join("config.json.bak.v4-2")),
+            0o644,
+            "硬链接本身的权限也不得被改（会穿透）"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.7（P2-01）**：> 4 MiB 的旧备份也必须收窄 —— 2.3.6 按“备份大小上限”跳过
+    /// chmod，导致含 token 的 0644 大备份**永久** world-readable（收窄不需要读内容）。
+    #[test]
+    fn p2_01_oversize_backup_is_still_narrowed() {
+        let root = mig_tmp("p201-bigbak");
+        let src = root.join("config.json");
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o640);
+        let old = root.join("config.json.bak.v4-1700000000");
+        let data = vec![b'x'; 5 * 1024 * 1024];
+        std::fs::write(&old, &data).unwrap();
+        set_mode(&old, 0o644);
+
+        let stats = harden_startup_backup_permissions(Some(&src));
+        assert_eq!(stats.hardened, 1, "{stats:?}");
+        assert_eq!(mode_of(&old), 0o640, "5 MiB 旧备份也必须收窄到 0640");
+        assert_eq!(std::fs::read(&old).unwrap(), data, "收窄不得改内容");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.7（P1-01）**：配置 > 4 MiB 时同内容备份仍必须被去重 —— 2.3.6 把备份侧的
+    /// 4 MiB 上限套在“当前配置”上，`changed=true` 的每次启动都新增一份完整备份。
+    #[test]
+    fn p1_01_large_config_dedupes_identical_backup() {
+        let root = mig_tmp("p101-bigcfg");
+        let src = root.join("config.json");
+        let data = vec![b'{'; 5 * 1024 * 1024];
+        std::fs::write(&src, &data).unwrap();
+        set_mode(&src, 0o640);
+        let bak = root.join("config.json.bak.v4-1700000000");
+        std::fs::write(&bak, &data).unwrap();
+        set_mode(&bak, 0o640);
+
+        let hit = find_identical_startup_backup(&src, "v4")
+            .expect("lookup must not fail")
+            .expect("5 MiB 配置的相同备份必须命中（2.3.6 的 4 MiB 上限会漏掉）");
+        assert_eq!(hit, bak);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.7（P2-03）**：当前配置是硬链接（`nlink>1`，配置管理常见）时不得失去去重 ——
+    /// 2.3.6 的 `read_regular_bounded` 把 `nlink==1` 判据也套在配置上。
+    #[test]
+    fn p2_03_hardlinked_config_dedupes_identical_backup() {
+        let root = mig_tmp("p203-hardcfg");
+        let src = root.join("config.json");
+        let data = br#"{"api":{"token":"tok"}}"#;
+        std::fs::write(&src, data).unwrap();
+        set_mode(&src, 0o640);
+        std::fs::hard_link(&src, root.join("config.current")).unwrap();
+        assert_eq!(std::fs::metadata(&src).unwrap().nlink(), 2);
+        let bak = root.join("config.json.bak.v4-1700000000");
+        std::fs::write(&bak, data).unwrap();
+        set_mode(&bak, 0o640);
+
+        let hit = find_identical_startup_backup(&src, "v4")
+            .expect("lookup must not fail")
+            .expect("硬链接配置的同内容备份必须命中");
+        assert_eq!(hit, bak);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.7（P3-02）**：隔离文件/目录的权限收窄走 fd 级 fchmod，**不跟随符号链接**；
+    /// 2.3.6 的 `std::fs::set_permissions(&dest)` 会改到链接目标。
+    #[test]
+    fn p3_02_no_follow_chmod_does_not_touch_symlink_targets() {
+        let root = mig_tmp("p302-nofollow");
+        let target = root.join("outside-token");
+        std::fs::write(&target, b"secret").unwrap();
+        set_mode(&target, 0o644);
+        let link = root.join("q-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(
+            set_mode_no_follow(&link, 0o600).is_err(),
+            "符号链接必须被 O_NOFOLLOW 拒绝"
+        );
+        assert_eq!(mode_of(&target), 0o644, "链接目标权限不得被改");
+        set_mode_no_follow(&target, 0o600).expect("普通文件可正常收窄");
+        assert_eq!(mode_of(&target), 0o600);
+
+        let dir = root.join("qdir");
+        std::fs::create_dir(&dir).unwrap();
+        set_mode(&dir, 0o755);
+        set_dir_mode_no_follow(&dir, 0o700).expect("真实目录可正常收窄");
+        assert_eq!(mode_of(&dir), 0o700);
+        let dlink = root.join("qdir-link");
+        std::os::unix::fs::symlink(&dir, &dlink).unwrap();
+        assert!(
+            set_dir_mode_no_follow(&dlink, 0o755).is_err(),
+            "目录符号链接必须被 O_NOFOLLOW 拒绝"
+        );
+        assert_eq!(mode_of(&dir), 0o700, "目录链接目标权限不得被改");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.7（P2-02）**：`renameat2` 不可用时的 `hard_link` 回退仍“不覆盖 + 内容保留”。
+    #[test]
+    fn p2_02_hardlink_fallback_moves_without_overwrite() {
+        let root = mig_tmp("p202-fallback");
+        let src = root.join("src.bin");
+        let dest = root.join("dest.bin");
+        std::fs::write(&src, b"new").unwrap();
+
+        crate::test_hooks::set_force_move_fallback(true);
+        let ok = move_no_replace(&src, &dest);
+        crate::test_hooks::set_force_move_fallback(false);
+        ok.expect("回退路径必须完成移动");
+        assert!(!src.exists(), "移动后源必须消失");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+
+        let src2 = root.join("src2.bin");
+        let dest2 = root.join("dest2.bin");
+        std::fs::write(&src2, b"new2").unwrap();
+        std::fs::write(&dest2, b"old2").unwrap();
+        crate::test_hooks::set_force_move_fallback(true);
+        let err = move_no_replace(&src2, &dest2);
+        crate::test_hooks::set_force_move_fallback(false);
+        assert_eq!(
+            err.expect_err("目标已存在时必须 AlreadyExists").kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&dest2).unwrap(), b"old2", "不得覆盖");
+        assert!(src2.exists(), "失败时源保持原状");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.7（P3-04）**：占位 + rename 的兼容路径若 rename 失败，必须删掉 0 字节占位，
+    /// 否则隔离目录（0700）里留下永久垃圾（2.3.6 直接返回、不清占位）。
+    #[test]
+    fn p3_04_placeholder_is_removed_when_rename_fails() {
+        let root = mig_tmp("p304-phclean");
+        let src = root.join("src.bin");
+        let dest = root.join("dest.bin");
+        std::fs::write(&src, b"new").unwrap();
+
+        crate::test_hooks::set_fail_placeholder_rename(true);
+        let r = move_via_placeholder(&src, &dest);
+        crate::test_hooks::set_fail_placeholder_rename(false);
+
+        assert!(r.is_err(), "注入 rename 失败后必须返回 Err");
+        assert!(!dest.exists(), "rename 失败必须删除 O_EXCL 占位");
+        assert!(src.exists(), "失败时源文件保持原状");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.8（P2-01）**：回退路径（`hard_link`+`unlink`）在两步之间崩溃会留下
+    /// `nlink=2` 残留（原路径 + `.backup-quarantine/` 内同 inode）。2.3.6/2.3.7 把它一律
+    /// 当"用户的硬链接"永久跳过 ⇒ 含 token 的 0644 备份永不收窄。现在必须**完成迁移**。
+    #[test]
+    fn p2_01_interrupted_fallback_move_is_repaired() {
+        let root = mig_tmp("p201-repair");
+        let src = root.join("config.json");
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o640);
+        let old = root.join("config.json.bak.v4-1700000200");
+        std::fs::write(&old, br#"{"api":{"token":"leak"}}"#).unwrap();
+        set_mode(&old, 0o644);
+        let qdir = root.join(".backup-quarantine");
+        std::fs::create_dir(&qdir).unwrap();
+        set_mode(&qdir, 0o700);
+        std::fs::hard_link(
+            &old,
+            qdir.join("1700000000-999-config.json.bak.v4-1700000200"),
+        )
+        .unwrap();
+        assert_eq!(std::fs::metadata(&old).unwrap().nlink(), 2);
+
+        let stats = harden_startup_backup_permissions(Some(&src));
+        assert_eq!(stats.repaired_moves, 1, "{stats:?}");
+        assert_eq!(stats.skipped_hardlink, 0, "{stats:?}");
+        assert!(!old.exists(), "被打断的 move 必须完成（原路径消失）");
+        assert_eq!(
+            std::fs::read_dir(&qdir).unwrap().count(),
+            1,
+            "隔离目录内的副本必须保留"
+        );
+        let qcopy = std::fs::read_dir(&qdir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(
+            mode_of(&qcopy),
+            0o600,
+            "**2.3.9（P3-01）**：修复路径必须与正常隔离路径同口径，把副本收到 0600"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.8（P2-01）**：真正的"用户硬链接"（另一条链接**不在**隔离目录里）仍必须跳过，
+    /// 不能因为新增的修复逻辑把 chmod 穿透到目录外的用户文件。
+    #[test]
+    fn p2_01_user_hardlink_is_still_skipped() {
+        let root = mig_tmp("p201-userlink");
+        let src = root.join("config.json");
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o640);
+        let outside = root.join("user-copy");
+        std::fs::write(&outside, br#"{"api":{"token":"leak"}}"#).unwrap();
+        set_mode(&outside, 0o644);
+        let old = root.join("config.json.bak.v4-1700000210");
+        std::fs::hard_link(&outside, &old).unwrap();
+        assert_eq!(std::fs::metadata(&old).unwrap().nlink(), 2);
+
+        let stats = harden_startup_backup_permissions(Some(&src));
+        assert_eq!(stats.skipped_hardlink, 1, "{stats:?}");
+        assert_eq!(stats.repaired_moves, 0, "{stats:?}");
+        assert_eq!(mode_of(&outside), 0o644, "用户文件权限不得被改");
+        assert!(old.exists(), "用户硬链接不得被删除");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.9（P3-01）**：P2-01 的修复路径不得**绕过** P3-03 的不变式 —— 隔离目录已不满足
+    /// 0700 时，不能把唯一副本留在里面（日志会声称"目录 0700 保护"）。此时必须**不删**原
+    /// 路径，改为就地收窄两个链接（它们都属于本服务），并计入 `quarantine_insecure`。
+    #[test]
+    fn p3_01_repair_refuses_insecure_quarantine_dir() {
+        let root = mig_tmp("p301-insecure");
+        let src = root.join("config.json");
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o640);
+        let old = root.join("config.json.bak.v4-1700000250");
+        std::fs::write(&old, br#"{"api":{"token":"leak"}}"#).unwrap();
+        set_mode(&old, 0o644);
+        let qdir = root.join(".backup-quarantine");
+        std::fs::create_dir(&qdir).unwrap();
+        // 模拟"崩溃后运维把隔离目录放宽"（或 0700 未生效）。
+        set_mode(&qdir, 0o755);
+        std::fs::hard_link(
+            &old,
+            qdir.join("1700000000-999-config.json.bak.v4-1700000250"),
+        )
+        .unwrap();
+
+        // **2.4.0（P3-02）**：harden 现在会先尝试把隔离目录按 fd 收窄到 0700（与
+        // `quarantine_startup_backup` 同口径）。这里用测试钩子模拟"目录 root-owned/只读，
+        // 收窄失败"，才进入"不达标 ⇒ 就地收窄、不完成 move"的分支。
+        crate::test_hooks::set_fail_dir_mode_no_follow(true);
+        let stats = harden_startup_backup_permissions(Some(&src));
+        crate::test_hooks::set_fail_dir_mode_no_follow(false);
+        assert_eq!(stats.quarantine_insecure, 1, "{stats:?}");
+        assert_eq!(
+            stats.repaired_moves, 0,
+            "不达标目录不得作为唯一副本：不得完成 move"
+        );
+        assert!(old.exists(), "原路径必须保留（不制造“已隔离”的错觉）");
+        assert_eq!(mode_of(&old), 0o640, "两个链接都必须就地收窄（同一 inode）");
+        let qcopy = std::fs::read_dir(&qdir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(mode_of(&qcopy), 0o640, "隔离副本同一 inode：权限同步收窄");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.9（P3-06）**：同一目录里**多份**崩溃残留必须共用一次隔离目录扫描并全部修复
+    /// （2.3.8 是每份都重新 `read_dir`；隔离目录只增不减 ⇒ O(n²)）。
+    #[test]
+    fn p3_06_quarantine_index_repairs_multiple_residues() {
+        let root = mig_tmp("p306-qindex");
+        let src = root.join("config.json");
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o640);
+        let qdir = root.join(".backup-quarantine");
+        std::fs::create_dir(&qdir).unwrap();
+        set_mode(&qdir, 0o700);
+        let mut olds = Vec::new();
+        for i in 0..3u64 {
+            let old = root.join(format!("config.json.bak.v4-17000003{i}"));
+            std::fs::write(&old, format!(r#"{{"api":{{"token":"leak{i}"}}}}"#)).unwrap();
+            set_mode(&old, 0o644);
+            std::fs::hard_link(
+                &old,
+                qdir.join(format!("1700000000-99{i}-config.json.bak.v4-17000003{i}")),
+            )
+            .unwrap();
+            olds.push(old);
+        }
+        let stats = harden_startup_backup_permissions(Some(&src));
+        assert_eq!(stats.repaired_moves, 3, "{stats:?}");
+        assert_eq!(stats.skipped_hardlink, 0, "{stats:?}");
+        for old in &olds {
+            assert!(!old.exists(), "每份残留都必须完成 move：{}", old.display());
+        }
+        assert_eq!(std::fs::read_dir(&qdir).unwrap().count(), 3);
+        let modes: Vec<u32> = std::fs::read_dir(&qdir)
+            .unwrap()
+            .map(|e| mode_of(&e.unwrap().path()))
+            .collect();
+        assert_eq!(modes, vec![0o600, 0o600, 0o600], "{modes:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.8（P3-02）**：`.backup-quarantine/` 已存在（另一实例/运维预建）时必须**复用它**
+    /// —— 2.3.7 及更早的 `DirBuilder::create` 会把 `EEXIST` 当致命错误，导致隔离偶发失效。
+    #[test]
+    fn p3_02_existing_quarantine_dir_is_reused() {
+        let root = mig_tmp("p302-qreuse");
+        let src = root.join("config.json");
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o640);
+        let old = root.join("config.json.bak.v4-1700000300");
+        std::fs::write(&old, br#"{"api":{"token":"leak"}}"#).unwrap();
+        set_mode(&old, 0o644);
+        let qdir = root.join(".backup-quarantine");
+        std::fs::create_dir(&qdir).unwrap();
+        set_mode(&qdir, 0o700);
+
+        crate::test_hooks::set_fail_set_permissions_errno(libc::EPERM);
+        let stats = harden_startup_backup_permissions(Some(&src));
+        crate::test_hooks::set_fail_set_permissions_errno(0);
+
+        assert_eq!(stats.quarantined, 1, "{stats:?}");
+        assert!(!old.exists(), "已存在的隔离目录必须被复用");
+        assert_eq!(std::fs::read_dir(&qdir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.8（P3-02）**：`.backup-quarantine/` 在 `lstat(NotFound)` 与 `create` 之间被**另一个
+    /// 实例**创建（真实竞态）⇒ `EEXIST` 不再当失败：重新校验类型后复用并完成隔离。
+    #[test]
+    fn p3_02_quarantine_dir_created_by_race_is_reused() {
+        let root = mig_tmp("p302-qrace");
+        let src = root.join("config.json");
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o640);
+        let old = root.join("config.json.bak.v4-1700000310");
+        std::fs::write(&old, br#"{"api":{"token":"leak"}}"#).unwrap();
+        set_mode(&old, 0o644);
+
+        crate::test_hooks::set_fail_set_permissions_errno(libc::EPERM);
+        crate::test_hooks::set_race_quarantine_dir(true);
+        let stats = harden_startup_backup_permissions(Some(&src));
+        crate::test_hooks::set_race_quarantine_dir(false);
+        crate::test_hooks::set_fail_set_permissions_errno(0);
+
+        assert_eq!(stats.quarantined, 1, "{stats:?}");
+        assert_eq!(stats.failed, 0, "{stats:?}");
+        assert!(!old.exists(), "EEXIST 后必须复用已有隔离目录并完成 move");
+        let qdir = root.join(".backup-quarantine");
+        assert_eq!(std::fs::read_dir(&qdir).unwrap().count(), 1);
+        assert_eq!(mode_of(&qdir), 0o700, "复用后仍强制 0700");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.8（P3-03）**：隔离目录最终权限不达 0700（组/其他仍有权）时**拒绝移入** ——
+    /// 移进一个非 0700 目录并不能提升保护强度，却会让日志/运维误以为"已隔离"。
+    #[test]
+    fn p3_03_insecure_quarantine_dir_refuses_move() {
+        let root = mig_tmp("p303-qinsecure");
+        let src = root.join("config.json");
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o640);
+        let old = root.join("config.json.bak.v4-1700000400");
+        std::fs::write(&old, br#"{"api":{"token":"leak"}}"#).unwrap();
+        set_mode(&old, 0o644);
+        let qdir = root.join(".backup-quarantine");
+        std::fs::create_dir(&qdir).unwrap();
+        set_mode(&qdir, 0o755);
+
+        crate::test_hooks::set_fail_set_permissions_errno(libc::EPERM);
+        crate::test_hooks::set_fail_dir_mode_no_follow(true);
+        let stats = harden_startup_backup_permissions(Some(&src));
+        crate::test_hooks::set_fail_dir_mode_no_follow(false);
+        crate::test_hooks::set_fail_set_permissions_errno(0);
+
+        assert_eq!(stats.quarantine_insecure, 1, "{stats:?}");
+        assert!(old.exists(), "权限不达 0700 的隔离目录不得接收文件");
+        assert_eq!(std::fs::read_dir(&qdir).unwrap().count(), 0);
+        assert_eq!(mode_of(&old), 0o644, "保留原状（不制造已隔离的错觉）");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.8（P3-04）**：`migrate-config` 的写前备份改为独占创建 + 不跟随符号链接：
+    /// 同名已存在 ⇒ 不覆盖；目标是符号链接 ⇒ 不写穿；创建即窄权限。
+    #[test]
+    fn p3_04_migrate_backup_is_exclusive_and_no_follow() {
+        let root = mig_tmp("p304-migbak");
+        let src = root.join("config.json");
+        let data = br#"{"api":{"token":"tok"}}"#;
+        std::fs::write(&src, data).unwrap();
+        set_mode(&src, 0o644);
+        let bak = root.join("config.json.bak.1700000500");
+        write_migrate_config_backup(&src, &bak).expect("第一次备份必须成功");
+        assert_eq!(std::fs::read(&bak).unwrap(), data);
+        assert_eq!(
+            mode_of(&bak),
+            0o640,
+            "创建即窄权限（(0644 & 0640) | 0600 = 0640）"
+        );
+
+        std::fs::write(&bak, b"keep").unwrap();
+        let e = write_migrate_config_backup(&src, &bak).expect_err("同名备份不得被覆盖");
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+        assert_eq!(std::fs::read(&bak).unwrap(), b"keep");
+
+        let target = root.join("outside");
+        std::fs::write(&target, b"outside").unwrap();
+        let link = root.join("config.json.bak.1700000501");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            write_migrate_config_backup(&src, &link).is_err(),
+            "符号链接目标必须被拒绝"
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"outside",
+            "不得写穿符号链接"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.9（P3-05）**：`migrate-config` 的写前备份必须**流式**复制（2.3.8 的 `fs::read`
+    /// 会把整份配置**又**读进内存一遍：peak RSS ≈ 2~3 倍文件大小，而 2.3.7 的 `fs::copy`
+    /// 是流式的）。这里用 16 MiB 验证内容逐字节一致 + 权限口径不变。
+    #[test]
+    fn p3_05_migrate_backup_streams_large_file() {
+        let root = mig_tmp("p305-stream");
+        let src = root.join("config.json");
+        let data: Vec<u8> = (0..16 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &data).unwrap();
+        set_mode(&src, 0o644);
+        let bak = root.join("config.json.bak.1700000700");
+        write_migrate_config_backup(&src, &bak).expect("大文件备份必须成功");
+        assert_eq!(std::fs::read(&bak).unwrap(), data, "流式复制必须逐字节一致");
+        assert_eq!(mode_of(&bak), 0o640);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.8（P3-05）**：超长配置名的备份必须"建得出来 + 认得回来 + 仍被收窄"，
+    /// 且旧的（未派生）长名备份保持兼容。
+    #[test]
+    fn p3_05_long_config_name_backup_is_bounded_and_recognized() {
+        let root = mig_tmp("p305-longname");
+        let long = format!("{}.json", "c".repeat(240));
+        let src = root.join(&long);
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o640);
+        assert!(long.len() > BACKUP_CFG_NAME_MAX, "测试前提：名字超过阈值");
+
+        let base = backup_bak_base(&src, "v4");
+        let created = create_unique_startup_backup(&src, &base, 1_700_000_600)
+            .expect("超长名也必须能创建备份");
+        let name = created.file_name().unwrap().to_str().unwrap().to_string();
+        assert!(name.len() <= NAME_MAX_BYTES, "{name} len={}", name.len());
+        assert!(
+            is_product_startup_backup_name(OsStr::new(&long), OsStr::new(&name)),
+            "识别器必须认得派生名: {name}"
+        );
+        let legacy = format!("{long}.bak.v4-1700000601");
+        assert!(
+            is_product_startup_backup_name(OsStr::new(&long), OsStr::new(&legacy)),
+            "旧的未派生长名备份也必须仍被识别"
+        );
+
+        set_mode(&created, 0o666);
+        let stats = harden_startup_backup_permissions(Some(&src));
+        assert!(stats.hardened >= 1, "{stats:?}");
+        assert_eq!(mode_of(&created), 0o640, "派生名备份也必须被收窄");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.8（P3-09）**：不变式 —— 产品**创建**的每个备份名都必须被**识别器**接受；
+    /// 用户自建形态必须继续被拒绝。防止"产品写出的备份自己不认识 ⇒ 永不收窄"。
+    #[test]
+    fn p3_09_created_backup_names_are_always_recognized() {
+        for label in ["v0", "v1", "v3", "v4", "v9", "v4294967295"] {
+            for ts in [0u64, 1, 1_700_000_000, u64::MAX] {
+                for attempt in [0u32, 1, 999] {
+                    let name = if attempt == 0 {
+                        format!("config.json.bak.{label}-{ts}")
+                    } else {
+                        format!("config.json.bak.{label}-{ts}-{attempt}")
+                    };
+                    assert!(
+                        is_product_startup_backup_name(
+                            OsStr::new("config.json"),
+                            OsStr::new(&name)
+                        ),
+                        "创建的名字必须被识别: {name}"
+                    );
+                }
+            }
+        }
+        for bad in [
+            "config.json.bak.20240101-1",
+            "config.json.bak.v4-abc",
+            "config.json.bak.evil",
+            "config.json.bakx",
+            "config.json.other",
+        ] {
+            assert!(
+                !is_product_startup_backup_name(OsStr::new("config.json"), OsStr::new(bad)),
+                "不得识别用户形态: {bad}"
+            );
+        }
+    }
+
+    /// **2.4.2（P2-01）**：非 UTF-8 配置名**必须参与**旧备份权限清理（2.3.8–2.4.1 整条跳过）。
+    #[test]
+    fn p2_01_non_utf8_config_name_is_hardened() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = std::ffi::OsStr::from_bytes(b"/tmp/conf-\xff.json");
+        let fname = std::ffi::OsStr::from_bytes(b"conf-\xff.json");
+        let p = std::path::Path::new(raw);
+        let mut targets: Vec<(PathBuf, OsString)> = Vec::new();
+        add_harden_target(&mut targets, p);
+        assert_eq!(targets.len(), 1, "非 UTF-8 名必须成为清理目标");
+        assert_eq!(targets[0].1.as_os_str(), fname, "名字必须按原始字节保存");
+        // 直接验证识别器（不落盘）：产品形态必须识别，用户形态继续拒绝。
+        let product = std::ffi::OsStr::from_bytes(b"conf-\xff.json.bak.v4-1700000000");
+        assert!(
+            is_product_startup_backup_name(fname, product),
+            "非 UTF-8 名的产品备份必须被识别"
+        );
+        let derived = std::ffi::OsStr::from_bytes(b"conf-\xff.json.bak.v4-1700000000-1");
+        assert!(is_product_startup_backup_name(fname, derived), "带序号形态");
+        let evil = std::ffi::OsStr::from_bytes(b"conf-\xff.json.bak.evil");
+        assert!(
+            !is_product_startup_backup_name(fname, evil),
+            "用户形态仍不得识别"
+        );
+    }
+
+    /// **2.4.2（P2-01）**：非 UTF-8 配置名也必须**去重**（2.4.1 返回 `None` ⇒ 每次启动多一份）。
+    #[test]
+    fn p2_01_non_utf8_config_name_dedup() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let root = mig_tmp("p201-dedup");
+        std::fs::create_dir_all(&root).unwrap();
+        let name = std::ffi::OsString::from_vec(b"c\xff.json".to_vec());
+        let src = root.join(&name);
+        let body = br#"{"api":{"token":"tok"}}"#;
+        std::fs::write(&src, body).unwrap();
+        set_mode(&src, 0o640);
+        // 先造一份与当前内容逐字节相同的旧备份（派生名 = 原名，名字短）。
+        let bak = root.join(std::ffi::OsStr::from_bytes(b"c\xff.json.bak.v4-1700000000"));
+        std::fs::write(&bak, body).unwrap();
+        set_mode(&bak, 0o640);
+        let hit = find_identical_startup_backup(&src, "v4").unwrap();
+        assert!(hit.is_some(), "非 UTF-8 名必须能命中逐字节相同的备份");
+        assert_eq!(hit.unwrap().file_name().unwrap(), bak.file_name().unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.4.3（P3-03）**：非 UTF-8 备份名 + chmod EPERM（root-owned）⇒ **必须隔离**。
+    ///
+    /// 2.4.2 在 `quarantine_startup_backup` 里对文件名 `to_str()`，非 UTF-8 时直接返回
+    /// `InvalidInput`（"旧备份路径没有合法文件名"）⇒ 隔离失败 ⇒ root-owned 的宽权限备份
+    /// （可能含 api.token）**原地保持 world-readable**，既不收窄也不隔离。
+    #[test]
+    fn p3_03_non_utf8_backup_name_is_quarantined_on_eperm() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let root = mig_tmp("p303-qutf8");
+        let name = std::ffi::OsString::from_vec(b"c\xff.json".to_vec());
+        let src = root.join(&name);
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o640);
+        let old = root.join(std::ffi::OsStr::from_bytes(b"c\xff.json.bak.v4-1700000600"));
+        let content = b"{\"api\":{\"token\":\"leak\"}}";
+        std::fs::write(&old, content).unwrap();
+        set_mode(&old, 0o644);
+
+        // chmod 一律 EPERM（模拟 root-owned：服务用户没有 CAP_FOWNER）⇒ 只能走隔离。
+        crate::test_hooks::set_fail_set_permissions(true);
+        let stats = harden_startup_backup_permissions(Some(&src));
+        crate::test_hooks::set_fail_set_permissions(false);
+
+        assert_eq!(stats.quarantined, 1, "{stats:?}");
+        assert_eq!(stats.failed, 0, "{stats:?}");
+        assert!(
+            !old.exists(),
+            "非 UTF-8 名的宽备份必须离开原路径（不得原地保留）"
+        );
+        let qdir = root.join(".backup-quarantine");
+        assert_eq!(mode_of(&qdir), 0o700, "隔离目录必须 0700");
+        let entries: Vec<_> = std::fs::read_dir(&qdir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(std::fs::read(&entries[0]).unwrap(), content);
+        assert_eq!(mode_of(&entries[0]), 0o600, "隔离文件必须 0600");
+        let qname = entries[0].file_name().unwrap();
+        let qb = qname.as_bytes();
+        assert!(
+            qb.contains(&0xff),
+            "隔离副本名必须保留原始 0xff 字节：{qname:?}"
+        );
+        assert!(
+            qb.ends_with(b"c\xff.json.bak.v4-1700000600"),
+            "隔离副本名必须以原文件名（原始字节）结尾：{qname:?}"
+        );
+        let prefix_len = qb.len() - b"c\xff.json.bak.v4-1700000600".len();
+        let prefix = std::str::from_utf8(&qb[..prefix_len]).unwrap();
+        assert!(
+            prefix.ends_with('-') && prefix.matches('-').count() == 2,
+            "前缀必须是 {{ts}}-{{pid}}-：{prefix:?}"
+        );
+        assert!(
+            prefix.bytes().all(|c| c.is_ascii_digit() || c == b'-'),
+            "{prefix:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.4.3（P3-03）**：隔离副本名派生 —— UTF-8 名与 2.4.2 逐字节一致；非 UTF-8 名保留
+    /// 原始字节并按 `NAME_MAX` 预算截断（不产生 U+FFFD、不超上限）。
+    #[test]
+    fn p3_03_quarantine_name_os_keeps_raw_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        // UTF-8：与旧的 &str 口径逐字节一致（含长名截断 + FNV 哈希）。
+        let long_utf8 = "x".repeat(400);
+        for s in ["config.json.bak.v4-1700000000".to_string(), long_utf8] {
+            assert_eq!(
+                quarantine_file_name_os(OsStr::new(&s)),
+                OsString::from(quarantine_file_name(&s)),
+                "UTF-8 名必须与 2.4.2 的派生逐字节一致：{s}"
+            );
+        }
+        // 非 UTF-8 短名：原样保留（含 0xff）。
+        let short = std::ffi::OsStr::from_bytes(b"c\xff.json.bak.v4-1700000000");
+        assert_eq!(quarantine_file_name_os(short), short.to_os_string());
+        // 非 UTF-8 长名：截断到 <=160 B + `-` + 16 hex，前缀原始字节不变。
+        let mut long = b"L".repeat(300);
+        long[10] = 0xff;
+        let got = quarantine_file_name_os(std::ffi::OsStr::from_bytes(&long));
+        let gb = got.as_bytes();
+        assert!(
+            gb.len() <= QUARANTINE_NAME_MAX,
+            "派生名必须 <= {QUARANTINE_NAME_MAX} B：{}",
+            gb.len()
+        );
+        assert_eq!(gb[10], 0xff, "原始字节不得被替换成 U+FFFD");
+        let tail = &gb[QUARANTINE_NAME_CUT..];
+        assert_eq!(tail.len(), 17, "截断点之后是 `-` + 16 hex：{tail:?}");
+        assert_eq!(tail[0], b'-');
+        assert!(tail[1..].iter().all(|c| c.is_ascii_hexdigit()), "{tail:?}");
+        assert_eq!(&gb[..QUARANTINE_NAME_CUT], &long[..QUARANTINE_NAME_CUT]);
+    }
+
+    /// **2.3.6（P2-04）**：root-owned（chmod EPERM）+ 隔离目录创建失败 ⇒
+    /// **不得** exit/panic；保留原状、计数 + WARN，服务继续启动。
+    #[test]
+    fn p2_04_quarantine_failure_is_not_fatal() {
+        let root = mig_tmp("p204-qfail");
+        let src = root.join("config.json");
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o640);
+        let old = root.join("config.json.bak.v4-1700000000");
+        std::fs::write(&old, br#"{"api":{"token":"leak"}}"#).unwrap();
+        set_mode(&old, 0o644);
+
+        crate::test_hooks::set_fail_set_permissions(true);
+        crate::test_hooks::set_fail_quarantine(true);
+        let stats = harden_startup_backup_permissions(Some(&src));
+        crate::test_hooks::set_fail_quarantine(false);
+        crate::test_hooks::set_fail_set_permissions(false);
+
+        assert_eq!(stats.quarantined, 0, "{stats:?}");
+        assert_eq!(stats.failed, 1, "{stats:?}");
+        assert!(old.exists(), "隔离失败时必须保留原状（内容不丢）");
+        assert_eq!(mode_of(&old), 0o644);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.6（P2-04/P3-07）**：EPERM ⇒ 移入 0700 隔离目录；隔离文件本身 0600。
+    #[test]
+    fn p2_04_eprem_backup_is_quarantined_with_0600() {
+        let root = mig_tmp("p204-q0600");
+        let src = root.join("config.json");
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o640);
+        let old = root.join("config.json.bak.v4-1700000000");
+        let content = b"{\"old\":1,\"api\":{\"token\":\"leak\"}}";
+        std::fs::write(&old, content).unwrap();
+        set_mode(&old, 0o644);
+
+        crate::test_hooks::set_fail_set_permissions(true);
+        let stats = harden_startup_backup_permissions(Some(&src));
+        crate::test_hooks::set_fail_set_permissions(false);
+        assert_eq!(stats.quarantined, 1, "{stats:?}");
+
+        assert!(!old.exists(), "过宽旧备份必须离开原路径");
+        let qdir = root.join(".backup-quarantine");
+        assert_eq!(mode_of(&qdir), 0o700, "隔离目录必须 0700");
+        let entries: Vec<_> = std::fs::read_dir(&qdir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(std::fs::read(&entries[0]).unwrap(), content);
+        assert_eq!(mode_of(&entries[0]), 0o600, "隔离文件必须 0600");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.6（P3-02）**：`move_no_replace` 对已存在目标必须返回 `AlreadyExists`，**绝不覆盖**。
+    #[test]
+    fn p3_02_move_no_replace_refuses_to_overwrite() {
+        let root = mig_tmp("p302-noreplace");
+        let src = root.join("src.bin");
+        let dest = root.join("dest.bin");
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dest, b"old").unwrap();
+        let e = move_no_replace(&src, &dest).expect_err("目标已存在时必须失败，不得覆盖");
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"old",
+            "既有目标内容不得被覆盖"
+        );
+        assert_eq!(std::fs::read(&src).unwrap(), b"new", "失败时源文件保持原状");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.6（P3-02）**：同秒/同 PID 的两份隔离文件都保留（内容不同，互不覆盖）。
+    #[test]
+    fn p3_02_quarantine_keeps_all_same_second_files() {
+        let root = mig_tmp("p302-samesec");
+        let src = root.join("config.json");
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o640);
+        let a = root.join("config.json.bak.v4-1700000001");
+        let b = root.join("config.json.bak.v4-1700000002");
+        std::fs::write(&a, b"{\"which\":\"a\"}").unwrap();
+        std::fs::write(&b, b"{\"which\":\"b\"}").unwrap();
+        set_mode(&a, 0o644);
+        set_mode(&b, 0o644);
+
+        crate::test_hooks::set_fail_set_permissions(true);
+        let stats = harden_startup_backup_permissions(Some(&src));
+        crate::test_hooks::set_fail_set_permissions(false);
+        assert_eq!(stats.quarantined, 2, "{stats:?}");
+
+        let qdir = root.join(".backup-quarantine");
+        let mut bodies: Vec<Vec<u8>> = std::fs::read_dir(&qdir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| std::fs::read(e.path()).unwrap())
+            .collect();
+        bodies.sort();
+        assert_eq!(
+            bodies,
+            vec![b"{\"which\":\"a\"}".to_vec(), b"{\"which\":\"b\"}".to_vec()],
+            "两份隔离内容都必须保留（rename 覆盖是 2.3.5 的 P3-02）"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.6（P3-02）**：超长备份名隔离时截断+哈希，不得 `ENAMETOOLONG` 导致启动失败。
+    #[test]
+    fn p3_02_long_backup_name_is_quarantined_within_name_max() {
+        let root = mig_tmp("p302-longname");
+        let cfg_name = format!("{}.json", "c".repeat(228));
+        assert!(cfg_name.len() > 200, "夹具必须是长文件名");
+        let src = root.join(&cfg_name);
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o640);
+        let old = root.join(format!("{cfg_name}.bak.v4-1700000000"));
+        std::fs::write(&old, b"{\"old\":1}").unwrap();
+        set_mode(&old, 0o644);
+
+        crate::test_hooks::set_fail_set_permissions(true);
+        let stats = harden_startup_backup_permissions(Some(&src));
+        crate::test_hooks::set_fail_set_permissions(false);
+        assert_eq!(stats.quarantined, 1, "{stats:?}");
+        assert_eq!(stats.failed, 0, "{stats:?}");
+
+        let qdir = root.join(".backup-quarantine");
+        let entries: Vec<_> = std::fs::read_dir(&qdir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(
+            entries[0].len() <= 255,
+            "隔离文件名 {} 超过 NAME_MAX",
+            entries[0].len()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.6（P3-05）**：另一实例持锁时本实例跳过（不阻塞、不改文件）；释放后下次启动处理。
+    #[test]
+    fn p3_05_concurrent_hardening_is_serialized() {
+        let root = mig_tmp("p305-lock");
+        let src = root.join("config.json");
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o640);
+        let old = root.join("config.json.bak.v4-1700000000");
+        std::fs::write(&old, b"{\"old\":1}").unwrap();
+        set_mode(&old, 0o644);
+
+        let guard = hold_dir_lock(&root);
+        let stats = harden_startup_backup_permissions(Some(&src));
+        assert_eq!(stats.busy, 1, "{stats:?}");
+        assert_eq!(mode_of(&old), 0o644, "持锁期间不得改动");
+        drop(guard);
+
+        let stats2 = harden_startup_backup_permissions(Some(&src));
+        assert_eq!(stats2.hardened, 1, "{stats2:?}");
+        assert_eq!(mode_of(&old), 0o640);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.6（P3-06）**：配置文件缺失/不是普通文件时仍扫描父目录（备份同样含 token）。
+    #[test]
+    fn p3_06_missing_config_still_scans_parent() {
+        let root = mig_tmp("p306-nocfg");
+        let src = root.join("config.json");
+        let old = root.join("config.json.bak.v4-1700000000");
+        std::fs::write(&old, b"{\"old\":1}").unwrap();
+        set_mode(&old, 0o644);
+        assert!(!src.exists());
+
+        let stats = harden_startup_backup_permissions(Some(&src));
+        assert_eq!(stats.hardened, 1, "{stats:?}");
+        assert_eq!(mode_of(&old), 0o640, "配置缺失时仍必须按 0640 收窄");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.6（P3-09）**：只读文件系统（EROFS）上 chmod 失败 ⇒ 跳过 + 计数，不 exit。
+    #[test]
+    fn p3_09_erofs_backup_is_skipped_not_fatal() {
+        let root = mig_tmp("p309-erofs");
+        let src = root.join("config.json");
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o640);
+        let old = root.join("config.json.bak.v4-1700000000");
+        std::fs::write(&old, b"{\"old\":1}").unwrap();
+        set_mode(&old, 0o644);
+
+        crate::test_hooks::set_fail_set_permissions_errno(libc::EROFS);
+        let stats = harden_startup_backup_permissions(Some(&src));
+        crate::test_hooks::set_fail_set_permissions_errno(0);
+        assert_eq!(stats.failed, 1, "{stats:?}");
+        assert_eq!(stats.quarantined, 0, "EROFS 下不应尝试隔离（写不进去）");
+        assert!(old.exists(), "只读 FS 上不得删/移文件");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.5（P3-01）/ 2.3.6（P3-01）**：`find_identical` 命中过宽备份时收窄；
+    /// 收窄失败**不再 fail-closed**（hardening 已尝试；这里失败只 WARN 并返回命中）。
+    #[test]
+    fn p3_01_identical_backup_wider_than_source_is_narrowed() {
+        let root = mig_tmp("p301-idthin");
+        let src = root.join("config.json");
+        let data = br#"{"api":{"token":"tok"}}"#;
+        std::fs::write(&src, data).unwrap();
+        set_mode(&src, 0o640);
+        let old = root.join("config.json.bak.v4-1760000000");
+        std::fs::write(&old, data).unwrap();
+        set_mode(&old, 0o644);
+
+        let hit = find_identical_startup_backup(&src, "v4")
+            .expect("lookup must not fail")
+            .expect("must hit identical backup");
+        assert_eq!(hit, old);
+        assert_eq!(mode_of(&old), 0o640, "过宽备份必须收窄到 0640");
+
+        // 源更窄（0600）时，备份的组只读位也必须收掉（不宽于源）。
+        set_mode(&src, 0o600);
+        set_mode(&old, 0o640);
+        let hit2 = find_identical_startup_backup(&src, "v4")
+            .unwrap()
+            .expect("must hit");
+        assert_eq!(hit2, old);
+        assert_eq!(mode_of(&old), 0o600, "备份不得宽于源文件");
+
+        // 收窄失败只 WARN：仍然返回命中（不再 Err/exit）。
+        set_mode(&old, 0o644);
+        crate::test_hooks::set_fail_set_permissions(true);
+        let r = find_identical_startup_backup(&src, "v4");
+        crate::test_hooks::set_fail_set_permissions(false);
+        assert!(
+            r.expect("收窄失败不得让查找失败").is_some(),
+            "仍应返回命中的备份路径"
+        );
+        assert_eq!(mode_of(&old), 0o644, "失败时保留原状");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /* ===================================================================== */
+    /* 2.3.5 · P3-02（CLI 端口覆盖必须比较值+类型）                            */
+    /* ===================================================================== */
+
+    /// **2.3.5（P3-02）**：配置端口是**字符串** `"8353"` + `--api-port 8353` ⇒
+    /// 值虽相同但 JSON 类型被归一，仍必须算 changed（生成备份 + 可归因步骤）。
+    #[test]
+    fn p3_02_string_port_normalization_is_changed_and_backed_up() {
+        let root = mig_tmp("p302-string");
+        let (mut cfg, cfg_path, _) = write_complete_v4_config(&root);
+        cfg["api"]["port"] = json!("8353");
+        cfg["dns_port"] = json!("5353");
+        let bytes = serde_json::to_vec_pretty(&cfg).unwrap();
+        std::fs::write(&cfg_path, &bytes).unwrap();
+
+        let args = Args::parse_from(["ebpdns", "--api-port", "8353", "--dns-udp-port", "5353"]);
+        let steps = apply_cli_overrides(&mut cfg, &args);
+        assert_eq!(
+            steps.len(),
+            2,
+            "字符串→数字（值相同、类型不同）必须计为 changed：{steps:?}"
+        );
+        assert!(
+            steps.iter().any(|s| s.contains("api.port")),
+            "步骤必须可归因：{steps:?}"
+        );
+        assert!(steps.iter().any(|s| s.contains("dns_port")), "{steps:?}");
+        assert_eq!(cfg["api"]["port"], json!(8353));
+        assert_eq!(cfg["dns_port"], json!(5353));
+
+        // 并入启动变更报告 ⇒ 必须生成备份（备份 = 类型归一前的原始字节）。
+        let mut report = StartupMigration {
+            from: 4,
+            ..Default::default()
+        };
+        merge_cli_overrides(&mut report, steps);
+        assert!(report.changed);
+        assert_eq!(report.cli_overrides, 2);
+        backup_config_before_startup_migration(Some(&cfg_path), &report);
+        let baks = startup_backups(&root);
+        assert_eq!(baks.len(), 1, "类型归一必须备份：{baks:?}");
+        assert_eq!(std::fs::read(root.join(&baks[0])).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.5（P3-02）**：配置端口是**数字**且与 CLI 相同（值+类型都相同）⇒
+    /// 不算 changed、不写盘、不产生备份（2.3.4 的"带同样参数重启不重复备份"保持）。
+    #[test]
+    fn p3_02_same_value_and_type_is_not_changed_and_not_backed_up() {
+        let root = mig_tmp("p302-num");
+        let (mut cfg, cfg_path, _) = write_complete_v4_config(&root);
+        cfg["api"]["port"] = json!(8353);
+        cfg["dns_port"] = json!(5353);
+        let bytes = serde_json::to_vec_pretty(&cfg).unwrap();
+        std::fs::write(&cfg_path, &bytes).unwrap();
+
+        let args = Args::parse_from(["ebpdns", "--api-port", "8353", "--dns-udp-port", "5353"]);
+        let steps = apply_cli_overrides(&mut cfg, &args);
+        assert!(steps.is_empty(), "值+类型都相同不得算 changed：{steps:?}");
+        assert_eq!(
+            std::fs::read(&cfg_path).unwrap(),
+            bytes,
+            "无变化不得改写磁盘"
+        );
+
+        let mut report = StartupMigration {
+            from: 4,
+            ..Default::default()
+        };
+        merge_cli_overrides(&mut report, steps);
+        assert!(!report.changed);
+        backup_config_before_startup_migration(Some(&cfg_path), &report);
+        assert!(
+            startup_backups(&root).is_empty(),
+            "无变化不得产生备份：{:?}",
+            startup_backups(&root)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.0（P3-04/P3-06）**：`check-config` 对连接层会拒绝的上游逐条 WARN；
+    /// 显式 false 单独提示「连接层将拒绝」；`offline` 只追加一行说明（不解析主机名）。
+    #[test]
+    fn check_config_warns_on_connection_rejected_upstreams() {
+        let cfg = json!({"upstreams": [
+            {"id": "local", "proto": "udp", "host": "127.0.0.1", "port": 53},
+            {"id": "deny", "proto": "udp", "host": "192.168.1.1", "port": 53, "allow_private_ip": false},
+            {"id": "pub", "proto": "udp", "host": "8.8.8.8", "port": 53}
+        ]});
+        let w = check_config_connection_warns(&cfg, true);
+        assert!(
+            w.iter()
+                .any(|x| x.contains("local") && x.contains("连接层会拒绝")),
+            "{w:?}"
+        );
+        assert!(
+            w.iter()
+                .any(|x| x.contains("deny") && x.contains("显式") && x.contains("连接层将拒绝")),
+            "显式 false 必须说明连接层将拒绝：{w:?}"
+        );
+        assert!(
+            w.iter().any(|x| x.contains("--offline")),
+            "offline 必须有一行说明：{w:?}"
+        );
+        // 全部公网 / disabled ⇒ 除 offline 说明外无告警（不制造噪声）。
+        let clean = json!({"upstreams": [
+            {"id": "pub", "proto": "udp", "host": "8.8.8.8", "port": 53},
+            {"id": "off", "proto": "udp", "host": "10.0.0.1", "port": 53, "enabled": false}
+        ]});
+        let w2 = check_config_connection_warns(&clean, true);
+        assert_eq!(w2.len(), 1, "只允许 offline 说明：{w2:?}");
+    }
+
+    /// **2.3.0（P3-03）/ 2.3.1（P2-01/P3-03）**：`nat64_prefixes` 配置键必须**先**下发到
+    /// 连接层判据、**再**做兼容扫描 —— 自定义前缀内的私网内嵌字面量必须进入 overlay 并
+    /// 产生 WARN；未下发前缀（2.3.0 的旧顺序）则不会命中（P2-01 的根因回归）。
+    #[test]
+    fn nat64_prefixes_config_reaches_connection_layer() {
+        assert!(ebpdns_upstream::validate_nat64_prefixes(&["2a00:64::/96".to_string()]).is_ok());
+        // ---- P2-01 回归：启动顺序 = 先 apply_nat64_prefixes，再 scan ----
+        let n64_cfg = json!({
+            "nat64_prefixes": ["2a00:64::/96"],
+            "upstreams": [
+                {"id": "n64", "proto": "udp", "host": "2a00:64::a00:1", "port": 53}
+            ]
+        });
+        apply_nat64_prefixes(&n64_cfg).unwrap();
+        let hits = scan_upstream_connection_compat(&n64_cfg, Duration::from_millis(0), false);
+        assert!(
+            hits.iter()
+                .any(|h| matches!(h.kind, UpstreamCompatKind::PrivateLiteralMissingKey)),
+            "自定义前缀内的私网内嵌字面量必须命中：{hits:?}"
+        );
+        let overlay = build_compat_overlay(&hits);
+        let mut rc = cfg_to_resolver(&n64_cfg);
+        assert_eq!(
+            overlay.apply(&mut rc, &n64_cfg),
+            1,
+            "P2-01：必须进入内存 overlay（否则连接层拒绝 ⇒ SERVFAIL）"
+        );
+        assert!(rc.upstreams[0].allow_private_ip);
+        let warns = check_config_connection_warns(&n64_cfg, true);
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.contains("n64") && w.contains("仅内存")),
+            "check-config 必须与启动同结论：{warns:?}"
+        );
+        // 反证：不先下发前缀（2.3.0 的顺序）⇒ 该字面量被当公网，扫描无命中。
+        apply_nat64_prefixes(&json!({})).unwrap();
+        let stale = scan_upstream_connection_compat(&n64_cfg, Duration::from_millis(0), false);
+        assert!(
+            stale.is_empty(),
+            "未下发前缀时不得命中（这正是 2.3.0 漏判的路径）：{stale:?}"
+        );
+        // ---- P3-03：/96 内嵌 v4 判据 + 默认恢复 ----
+        apply_nat64_prefixes(&json!({"nat64_prefixes": ["2a00:64::/96"]})).unwrap();
+        assert!(ebpdns_upstream::is_non_global_ip(
+            "2a00:64::a00:1".parse().unwrap()
+        ));
+        assert!(!ebpdns_upstream::is_non_global_ip(
+            "2a00:64::808:808".parse().unwrap()
+        ));
+        // 缺键 = 默认 WKP；恢复默认，避免影响同进程其它用例。
+        apply_nat64_prefixes(&json!({})).unwrap();
+        assert!(!ebpdns_upstream::is_non_global_ip(
+            "2a00:64::a00:1".parse().unwrap()
+        ));
+    }
+
     /// `endpoints` 快照必须**如实**列出 `udp` / `udp6` / `tcp` / `tcp6` 四项。
     #[test]
     fn endpoints_snapshot_lists_four_slots() {
@@ -5819,8 +10675,63 @@ mod tests {
             json!(state_dir.display().to_string()),
             "补进去的 `state_dir` 必须是**本次真正使用**的目录，不是生产默认路径"
         );
-        assert_eq!(after["config_version"], json!(3));
+        assert_eq!(after["config_version"], json!(4));
         assert!(after.get("rules").is_none(), "镜像键必须删除（真源已建立）");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.9（P2-01）**：`migrate-config` 对**超长配置名**也必须能备份/写回 —— 2.3.8 的
+    /// P3-05 只修了启动备份路径，`{config}.bak.<ts>` 与 `{config}.tmp.<pid>` 仍会
+    /// `ENAMETOOLONG`；而启动备份失败时给出的恢复指引正是"改用 `migrate-config`"。
+    #[test]
+    fn p2_01_migrate_config_long_name_is_bounded() {
+        let root = mig_tmp("p201-miglong");
+        let state_dir = root.join("state-long");
+        let cfg_name = format!("{}.json", "m".repeat(240)); // 245 B
+        let cfg_path = root.join(&cfg_name);
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_vec_pretty(&json!({
+                "config_version": 2,
+                "rules": [{"id": "rl", "match": "long.example", "action": "block"}],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let rc = run_migrate_config(
+            Some(&cfg_path),
+            false,
+            false,
+            false,
+            false,
+            Some(state_dir.as_path()),
+            None,
+        );
+        assert_eq!(rc, MIGRATE_RC_OK, "长名配置也必须能完成迁移（rc={rc}）");
+        let names: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            names.iter().all(|n| n.len() <= NAME_MAX_BYTES),
+            "目录内文件名必须 ≤ NAME_MAX：{names:?}"
+        );
+        let bak = names
+            .iter()
+            .find(|n| n.contains(".bak."))
+            .expect("必须留下写前备份");
+        assert!(
+            is_product_startup_backup_name(OsStr::new(&cfg_name), OsStr::new(bak)),
+            "migrate-config 的备份名必须被下一次启动的 harden 识别：{bak}"
+        );
+        assert!(
+            !names.iter().any(|n| n.contains(".tmp.")),
+            "临时文件不得残留：{names:?}"
+        );
+        assert!(
+            state_dir.join("rules.json").is_file(),
+            "规则真源必须落到显式 state_dir"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -5891,7 +10802,7 @@ mod tests {
 
         let (from, steps) = migrate_schema_at(&mut cfg, Some(state_dir.as_path()));
         assert_eq!(from, 2, "来源版本必须是 2");
-        assert_eq!(cfg["config_version"], json!(3), "必须提到 3");
+        assert_eq!(cfg["config_version"], json!(4), "必须提到 4");
         assert!(
             cfg.get("rules").is_none(),
             "必须删除 `config.json.rules` 镜像键（2→3 的减法步骤）"
@@ -5912,7 +10823,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// **幂等**：已经是 v3 且真源已存在 ⇒ 不再产生任何迁移步骤。
+    /// **幂等**：已经是 v4（当前版本）且真源已存在 ⇒ 不再产生任何迁移步骤。
     #[test]
     fn migrate_v2_to_v3_is_idempotent_when_already_migrated() {
         let root = mig_tmp("idem");
@@ -5924,12 +10835,82 @@ mod tests {
             serde_json::to_vec(&json!({"version": 1, "count": 1, "rules": rules})).unwrap(),
         )
         .unwrap();
-        let mut cfg = json!({"config_version": 3, "state_dir": state_dir.display().to_string()});
+        let mut cfg = json!({"config_version": 4, "state_dir": state_dir.display().to_string()});
         let (from, steps) = migrate_schema_at(&mut cfg, Some(state_dir.as_path()));
-        assert_eq!(from, 3);
-        assert!(steps.is_empty(), "v3 且无镜像键 ⇒ 无步骤，实际 {steps:?}");
+        assert_eq!(from, 4);
+        assert!(steps.is_empty(), "v4 且无镜像键 ⇒ 无步骤，实际 {steps:?}");
         assert!(cfg.get("rules").is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.3.1（P3-04/P3-06）**：`v3→v4` 迁移补 `api.trusted_proxies` 子键，并把旧
+    /// PUT 遗留的 `host:port` / `addr:port` 归一为 `host`/`addr` + `port`（等价改写）；
+    /// 已是 v4 ⇒ 幂等（无步骤）。
+    #[test]
+    fn migrate_v3_to_v4_adds_trusted_proxies_and_normalizes_legacy_host_port() {
+        let mut cfg = json!({
+            "config_version": 3,
+            "api": {"host": "0.0.0.0", "port": 8353, "token": ""},
+            "upstreams": [
+                {"id": "v4", "proto": "udp", "host": "1.1.1.1:5353", "addr": "1.1.1.1:5353", "port": 53},
+                {"id": "v6", "proto": "udp", "host": "[2001:db8::1]:853", "port": 53},
+                {"id": "name", "proto": "udp", "host": "dns.lan:53", "port": 53},
+                {"id": "ok", "proto": "udp", "host": "8.8.8.8", "port": 53}
+            ]
+        });
+        let (from, steps) = migrate_schema_at(&mut cfg, None);
+        assert_eq!(from, 3);
+        assert_eq!(cfg["config_version"], json!(4));
+        assert_eq!(
+            cfg["api"]["trusted_proxies"],
+            json!([]),
+            "P3-04：升级配置必须补 api.trusted_proxies 子键"
+        );
+        let ups = cfg["upstreams"].as_array().unwrap();
+        assert_eq!(ups[0]["host"], json!("1.1.1.1"));
+        assert_eq!(ups[0]["addr"], json!("1.1.1.1"), "addr 同形也必须归一");
+        assert_eq!(ups[0]["port"], json!(5353), "内嵌端口必须写进 port");
+        assert_eq!(ups[1]["host"], json!("2001:db8::1"), "[v6]:port 必须归一");
+        assert_eq!(ups[1]["port"], json!(853));
+        assert_eq!(ups[2]["host"], json!("dns.lan"), "hostname:port 必须归一");
+        assert_eq!(ups[2]["port"], json!(53));
+        assert_eq!(ups[3]["host"], json!("8.8.8.8"), "合法 host 不得被改写");
+        assert_eq!(ups[3]["port"], json!(53));
+        assert!(
+            steps.iter().any(|s| s.contains("trusted_proxies")),
+            "迁移步骤必须点名 trusted_proxies：{steps:?}"
+        );
+        assert!(
+            steps.iter().filter(|s| s.contains("归一化上游")).count() == 3,
+            "三条 legacy 上游各一步：{steps:?}"
+        );
+        // 幂等：再迁移一次 ⇒ 无步骤、值不变。
+        let before = cfg.clone();
+        let (from2, steps2) = migrate_schema_at(&mut cfg, None);
+        assert_eq!(from2, 4);
+        assert!(steps2.is_empty(), "v4 不得再次迁移：{steps2:?}");
+        assert_eq!(cfg, before);
+
+        // **2.3.3（P3-03）**：已是 v4 但残留旧 `host:port` ⇒ **同样归一**（与版本解耦）。
+        let mut v4_residual = json!({
+            "config_version": 4,
+            "api": {"host": "127.0.0.1", "port": 8353, "token": "", "trusted_proxies": []},
+            "upstreams": [
+                {"id": "res", "proto": "udp", "host": "[2001:db8::2]:5353", "port": 53}
+            ]
+        });
+        let (from4, steps4) = migrate_schema_at(&mut v4_residual, None);
+        assert_eq!(from4, 4);
+        assert_eq!(
+            v4_residual["upstreams"][0]["host"],
+            json!("2001:db8::2"),
+            "v4 残留 [v6]:port 必须归一"
+        );
+        assert_eq!(v4_residual["upstreams"][0]["port"], json!(5353));
+        assert!(
+            steps4.iter().any(|s| s.contains("归一化上游")),
+            "v4 残留形态必须出现在步骤里：{steps4:?}"
+        );
     }
 
     /// **2.1.23（DEF-222-05）**：外部改写 `config.json` 之后**重新锚定提交点** ⇒
@@ -6305,5 +11286,243 @@ mod tests {
         apply_cfg(&mut fresh, &dft);
         assert!(fresh.dnssec_cache_variants);
         assert!(!fresh.ecs_cache_variants);
+    }
+
+    /* ===================================================================== */
+    /* 2.4.0 · P2-01（非 UTF-8 路径的备份/迁移名必须保留原始字节）             */
+    /* 2.4.0 · P3-01（非 UTF-8 长名的有界派生 ≤ NAME_MAX）                     */
+    /* 2.4.0 · P3-02（不达标隔离目录先尝试收窄）                               */
+    /* ===================================================================== */
+
+    /// **2.4.0（P2-01）**：配置路径的**目录部分**含非 UTF-8 字节时，启动备份/迁移备份路径必须
+    /// 保留原始字节。2.3.9 用 `Path::display()` 拼新名字 ⇒ 目录里的非 UTF-8 字节被换成
+    /// U+FFFD ⇒ 目标目录不存在 ⇒ 启动 `exit(2)`（而恢复指引 `migrate-config` 同样 ENOENT）。
+    #[test]
+    fn p2_01_backup_paths_preserve_non_utf8_dir() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let root = mig_tmp("p201-nonutf8dir");
+        let raw = root.join(OsString::from_vec(b"d\xff".to_vec()));
+        std::fs::create_dir_all(&raw).unwrap();
+        let cfg = raw.join("config.json");
+        std::fs::write(&cfg, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&cfg, 0o640);
+
+        let bak_base = backup_bak_base(&cfg, "v4");
+        assert_eq!(
+            bak_base.parent().unwrap().as_os_str().as_bytes(),
+            raw.as_os_str().as_bytes(),
+            "备份基名必须保留目录的原始字节"
+        );
+        assert_eq!(
+            bak_base.file_name().unwrap().as_bytes(),
+            OsStr::new("config.json.bak.v4").as_bytes()
+        );
+        let bak = create_unique_startup_backup(&cfg, &bak_base, 1_760_000_500).unwrap();
+        assert!(bak.is_file(), "备份必须真的落在原始目录里");
+        assert_eq!(mode_of(&bak), 0o640);
+
+        let mb = migrate_config_backup_path(&cfg, 1_760_000_500);
+        let mt = migrate_config_tmp_path(&cfg);
+        for p in [&mb, &mt] {
+            assert_eq!(
+                p.parent().unwrap().as_os_str().as_bytes(),
+                raw.as_os_str().as_bytes(),
+                "migrate 路径必须保留目录原始字节：{}",
+                p.display()
+            );
+        }
+        assert_eq!(
+            mb.file_name().unwrap().as_bytes(),
+            OsStr::new("config.json.bak.1760000500").as_bytes()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.4.0（P3-01）**：非 UTF-8 **长**文件名的有界派生必须 ≤ `NAME_MAX`（2.3.9 原样返回，
+    /// 再被 `display()` 展开成 U+FFFD 后超过 255 ⇒ `ENAMETOOLONG`）。
+    #[test]
+    fn p3_01_non_utf8_long_name_is_bounded() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let root = mig_tmp("p301-nonutf8long");
+        let mut name = vec![b'x'; 240];
+        name.push(0xff);
+        name.extend_from_slice(b".json"); // 246 B
+        let cfg = root.join(std::ffi::OsString::from_vec(name));
+        std::fs::write(&cfg, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&cfg, 0o640);
+
+        let bak_base = backup_bak_base(&cfg, "v4");
+        let bak = create_unique_startup_backup(&cfg, &bak_base, 1_760_000_600).unwrap();
+        for p in [&cfg, &bak] {
+            assert!(
+                file_name_len(p) <= NAME_MAX_BYTES,
+                "文件名必须 ≤ NAME_MAX：{}",
+                p.display()
+            );
+        }
+        // 派生名 = 原始字节的前 216 B + '-' + 16 hex（不经过 U+FFFD 展开），再拼 ".bak.v4"。
+        let base_name = bak_base.file_name().unwrap().as_bytes();
+        assert!(base_name.starts_with(&vec![b'x'; 216]));
+        assert_eq!(base_name.len(), BACKUP_CFG_NAME_MAX + ".bak.v4".len());
+        let mb = migrate_config_backup_path(&cfg, 1_760_000_700);
+        let mt = migrate_config_tmp_path(&cfg);
+        assert!(file_name_len(&mb) <= NAME_MAX_BYTES, "{}", mb.display());
+        assert!(file_name_len(&mt) <= NAME_MAX_BYTES, "{}", mt.display());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.4.0（P2-01）**：`migrate-config` 对**非 UTF-8 目录**必须能建备份/写回（启动备份失败
+    /// 时的恢复指引就是它；2.3.9 两条路径同样 ENOENT，构成"恢复路径也不可用"）。
+    #[test]
+    fn p2_01_migrate_config_non_utf8_dir() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let root = mig_tmp("p201-mig-nonutf8");
+        let raw = root.join(OsString::from_vec(b"d\xff".to_vec()));
+        std::fs::create_dir_all(&raw).unwrap();
+        let cfg = raw.join("config.json");
+        std::fs::write(
+            &cfg,
+            serde_json::to_vec_pretty(&json!({
+                "config_version": 2,
+                "rules": [{"id": "rl", "match": "nonutf8.example", "action": "block"}],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let state_dir = root.join("state");
+        let rc = run_migrate_config(
+            Some(&cfg),
+            false,
+            false,
+            false,
+            false,
+            Some(state_dir.as_path()),
+            None,
+        );
+        assert_eq!(rc, MIGRATE_RC_OK, "非 UTF-8 目录必须能完成迁移（rc={rc}）");
+        let mut backups = 0;
+        for e in std::fs::read_dir(&raw).unwrap() {
+            let n = e.unwrap().file_name();
+            if n.as_bytes().starts_with(b"config.json.bak.") {
+                backups += 1;
+            }
+        }
+        assert_eq!(backups, 1, "备份必须落在原始目录里");
+        assert!(
+            state_dir.join("rules.json").is_file(),
+            "规则真源必须落到显式 state_dir"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **2.4.0（P3-02）**：服务自己拥有的 0755 隔离目录应先被收窄到 0700，再按 P3-01 完成
+    /// 被打断的 move（2.3.9 只判不修：永远留在 insecure 分支，副本留在 0755 目录里）。
+    #[test]
+    fn p3_02_insecure_owned_quarantine_dir_is_secured() {
+        let root = mig_tmp("p302-secure");
+        let src = root.join("config.json");
+        std::fs::write(&src, br#"{"api":{"token":"tok"}}"#).unwrap();
+        set_mode(&src, 0o640);
+        let old = root.join("config.json.bak.v4-1700000300");
+        std::fs::write(&old, br#"{"api":{"token":"leak"}}"#).unwrap();
+        set_mode(&old, 0o644);
+        let qdir = root.join(".backup-quarantine");
+        std::fs::create_dir(&qdir).unwrap();
+        set_mode(&qdir, 0o755);
+        std::fs::hard_link(&old, qdir.join("1700000000-999-x")).unwrap();
+
+        let stats = harden_startup_backup_permissions(Some(&src));
+        assert_eq!(stats.quarantine_insecure, 0, "{stats:?}");
+        assert_eq!(stats.repaired_moves, 1, "{stats:?}");
+        assert_eq!(mode_of(&qdir), 0o700, "隔离目录必须先被收窄");
+        assert!(!old.exists(), "move 必须完成（原路径消失）");
+        let qcopy = std::fs::read_dir(&qdir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(mode_of(&qcopy), 0o600);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /* ===================================================================== */
+    /* 2.4.1 · P2-01（非 UTF-8 目录：注入值不得被 display() 破坏）              */
+    /* 2.4.1 · P2-02（相对 --config：注入值必须绝对化，避免二次拼接）           */
+    /* 2.4.1 · P3-01（非 UTF-8 --state-dir 不得写成 U+FFFD）                    */
+    /* ===================================================================== */
+
+    /// **2.4.1（P2-02）**：`--config sub/config.json`（相对路径）时，注入的规则/订阅路径
+    /// 必须是**绝对**路径。2.4.0 注入 `sub/rules_local.json`，而消费侧（F30）按 config.json
+    /// 所在目录解析相对值 ⇒ 实际 `sub/sub/rules_local.json`（镜像/订阅明细写到错误嵌套目录）。
+    #[test]
+    fn p2_02_migrate_cfg_relative_config_injects_absolute_paths() {
+        let mut cfg = json!({"config_version": 4});
+        let report = migrate_cfg(&mut cfg, Some(std::path::Path::new("sub/config.json")));
+        assert_eq!(report.injected_path_keys, 2);
+        let cwd = std::env::current_dir().unwrap();
+        for (key, name) in [
+            ("rule_local_file", "rules_local.json"),
+            ("rule_sub_file", "rules_sub.json"),
+        ] {
+            let v = cfg[key].as_str().unwrap();
+            assert!(
+                std::path::Path::new(v).is_absolute(),
+                "{key} 必须是绝对路径（got {v}）"
+            );
+            assert_eq!(std::path::Path::new(v), cwd.join("sub").join(name), "{key}");
+        }
+    }
+
+    /// **2.4.1（P2-01）**：配置**目录**含非 UTF-8 字节时，注入值必须是**相对文件名**
+    /// （ASCII，字节保真；消费侧按 config.json 同目录解析）—— 2.4.0 的 `display()` 会把
+    /// 目录里的非法字节换成 U+FFFD，注入值指向不存在的目录。
+    #[test]
+    fn p2_01_migrate_cfg_non_utf8_dir_injects_relative_names() {
+        use std::os::unix::ffi::OsStringExt;
+        let mut cfg = json!({"config_version": 4});
+        let dir = std::ffi::OsString::from_vec(b"d\xff".to_vec());
+        let path = std::path::PathBuf::from(dir).join("config.json");
+        let report = migrate_cfg(&mut cfg, Some(&path));
+        assert_eq!(report.injected_path_keys, 2);
+        assert_eq!(cfg["rule_local_file"], json!("rules_local.json"));
+        assert_eq!(cfg["rule_sub_file"], json!("rules_sub.json"));
+    }
+
+    /// **2.4.1（P3-01）**：`--state-dir` 非 UTF-8 且本次会把 `state_dir` 写进配置 ⇒
+    /// **拒绝**（rc=2，未改动任何文件）。2.4.0 会把它写成 U+FFFD ⇒ 下次启动指向不存在的目录。
+    #[test]
+    fn p3_01_migrate_config_refuses_non_utf8_state_dir() {
+        use std::os::unix::ffi::OsStringExt;
+        let root = mig_tmp("p301-nonutf8-state");
+        let cfg_path = root.join("config.json");
+        let body = serde_json::to_vec_pretty(&json!({
+            "config_version": 2,
+            "rules": [{"id": "r1", "match": "x.example", "action": "block"}],
+        }))
+        .unwrap();
+        std::fs::write(&cfg_path, &body).unwrap();
+        let state_dir = root.join(std::ffi::OsString::from_vec(b"st\xff".to_vec()));
+        let rc = run_migrate_config(
+            Some(&cfg_path),
+            false,
+            false,
+            false,
+            false,
+            Some(state_dir.as_path()),
+            None,
+        );
+        assert_eq!(
+            rc, MIGRATE_RC_CONFIG,
+            "非 UTF-8 state_dir 必须 fail-closed，不能写坏配置"
+        );
+        assert_eq!(
+            std::fs::read(&cfg_path).unwrap(),
+            body,
+            "拒绝时必须未改动任何文件"
+        );
+        assert!(!state_dir.exists(), "拒绝时不得创建 state 目录/写规则真源");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -2848,3 +2848,57 @@ mod tests {
         assert!(c.len() <= 128);
     }
 }
+
+/// **2.5.4（P3-03）**：缓存容器必须使用 std `RandomState`（SipHash-1-3）。
+///
+/// 断言对象是 [`S3FifoCache`] 的**真实字段**（子模块可访问父模块私有字段），
+/// 不是测试里临时 `new` 的 `HashMap` —— 后者与实现没有类型关联，改了容器也全绿。
+#[cfg(test)]
+mod hasher_policy_tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+    use std::hash::BuildHasher;
+
+    fn assert_std_map<K, V, S: BuildHasher + 'static>(_: &HashMap<K, V, S>) {
+        let h = std::any::type_name::<S>();
+        assert!(
+            h.contains("RandomState"),
+            "缓存 HashMap 必须用 std RandomState: {h}"
+        );
+    }
+
+    fn assert_std_set<K, S: BuildHasher + 'static>(_: &HashSet<K, S>) {
+        let h = std::any::type_name::<S>();
+        assert!(
+            h.contains("RandomState"),
+            "缓存 HashSet 必须用 std RandomState: {h}"
+        );
+    }
+
+    #[test]
+    fn perf254_cache_containers_use_std_random_state_not_foldhash() {
+        let c = S3FifoCache::new(64);
+        {
+            let hot = c.hot.read();
+            assert_std_map(&hot);
+        }
+        {
+            let w = c.wire.lock();
+            assert_std_map(&w.map);
+        }
+        {
+            let p = c.policy[0].lock();
+            assert_std_set(&p.gset);
+            assert_std_map(&p.freq);
+            assert_std_map(&p.sizes);
+            assert_std_set(&p.negatives);
+        }
+        // 运行时构造 needle，避免测试字符串自指。
+        let bad = ["fold", "hash"].concat();
+        let manifest = include_str!("../Cargo.toml");
+        assert!(
+            !manifest.contains(bad.as_str()),
+            "H1 已回退 SipHash：cache crate 不得重新引入 foldhash"
+        );
+    }
+}

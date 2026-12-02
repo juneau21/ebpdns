@@ -17,6 +17,10 @@ pub struct EdnsInfo {
     pub qbytes: Option<Vec<u8>>,
     pub bufsize: u16,
     pub opt_bytes: Option<Vec<u8>>,
+    /// **2.2.7（P3-07）**：查询 OPT 的 EDNS version（TTL 字节 1）。无 OPT ⇒ 0。
+    pub version: u8,
+    /// **2.2.7（P3-07）**：查询 OPT 的 extended-rcode 高 8 位（TTL 字节 0）。请求里通常 0。
+    pub ext_rcode: u8,
 }
 
 /// **[历史归因]** 单次遍历 question + additional 段，对齐 Python `_question_edns_info`。
@@ -28,6 +32,8 @@ pub fn question_edns_info(data: &[u8]) -> EdnsInfo {
             qbytes: None,
             bufsize: DEFAULT_BUF_SIZE,
             opt_bytes: None,
+            version: 0,
+            ext_rcode: 0,
         };
     }
     let qd = match be_u16(data, 4) {
@@ -50,6 +56,8 @@ pub fn question_edns_info(data: &[u8]) -> EdnsInfo {
                 qbytes: if qi == 0 { None } else { qbytes },
                 bufsize: DEFAULT_BUF_SIZE,
                 opt_bytes: None,
+                version: 0,
+                ext_rcode: 0,
             };
         }
         loop {
@@ -68,6 +76,8 @@ pub fn question_edns_info(data: &[u8]) -> EdnsInfo {
                         qbytes: if qi == 0 { None } else { qbytes },
                         bufsize: DEFAULT_BUF_SIZE,
                         opt_bytes: None,
+                        version: 0,
+                        ext_rcode: 0,
                     };
                 }
                 pos += 2;
@@ -79,6 +89,8 @@ pub fn question_edns_info(data: &[u8]) -> EdnsInfo {
                     qbytes: if qi == 0 { None } else { qbytes },
                     bufsize: DEFAULT_BUF_SIZE,
                     opt_bytes: None,
+                    version: 0,
+                    ext_rcode: 0,
                 };
             }
             pos += 1 + ln as usize;
@@ -87,6 +99,8 @@ pub fn question_edns_info(data: &[u8]) -> EdnsInfo {
                     qbytes: if qi == 0 { None } else { qbytes },
                     bufsize: DEFAULT_BUF_SIZE,
                     opt_bytes: None,
+                    version: 0,
+                    ext_rcode: 0,
                 };
             }
         }
@@ -96,6 +110,8 @@ pub fn question_edns_info(data: &[u8]) -> EdnsInfo {
                 qbytes: if qi == 0 { None } else { qbytes },
                 bufsize: DEFAULT_BUF_SIZE,
                 opt_bytes: None,
+                version: 0,
+                ext_rcode: 0,
             };
         }
         if qi == 0 {
@@ -107,6 +123,8 @@ pub fn question_edns_info(data: &[u8]) -> EdnsInfo {
     // ---- additional 段：找 OPT RR ----
     let mut bufsize = DEFAULT_BUF_SIZE;
     let mut opt_bytes: Option<Vec<u8>> = None;
+    let mut version = 0u8;
+    let mut ext_rcode = 0u8;
     for _ in 0..ar {
         let rstart = pos;
         if pos >= dlen {
@@ -174,6 +192,11 @@ pub fn question_edns_info(data: &[u8]) -> EdnsInfo {
         if rtype == TYPE_OPT {
             let raw_buf = be_u16(data, pos + 2).unwrap_or(0);
             bufsize = clamp_bufsize_received(raw_buf);
+            // TTL 字段 = ext-rcode(1) + version(1) + flags(2)；OPT 的 name 是根（1B），
+            // 循环里的 `pos` 已在 name 之后 ⇒ TTL 起点 = pos + 4（type2 + class2）。
+            // **2.2.7（P3-07）**：EDNS version≠0 必须回 BADVERS（ext-rcode=1）。
+            ext_rcode = *data.get(pos + 4).unwrap_or(&0);
+            version = *data.get(pos + 5).unwrap_or(&0);
             opt_bytes = Some(data[rstart..rr_end].to_vec());
         }
         pos = rr_end;
@@ -183,6 +206,8 @@ pub fn question_edns_info(data: &[u8]) -> EdnsInfo {
         qbytes,
         bufsize,
         opt_bytes,
+        version,
+        ext_rcode,
     }
 }
 
@@ -191,6 +216,8 @@ fn fallback() -> EdnsInfo {
         qbytes: None,
         bufsize: DEFAULT_BUF_SIZE,
         opt_bytes: None,
+        version: 0,
+        ext_rcode: 0,
     }
 }
 

@@ -133,17 +133,103 @@ pub fn check_0x20(query: &[u8], response: &[u8]) -> bool {
         return false;
     }
     // 一并校验 qtype/qclass 4 字节一致。
+    //
+    // **2.2.7（P2-07）**：旧实现在 `response.len() < qs + 4` 时**跳过**尾部校验并返回
+    // `true` —— 上游只要回一个"root question + 12 字节头"（13 字节）就能通过 0x20，
+    // 而 `relay_upstream_response` 按 `qbytes.len()` 切片回显 question ⇒ 越界 panic。
+    // 现在：question 段不完整（查询侧或响应侧）一律 **fail-closed**。
     let qs = 12 + qn.len();
-    if query.len() >= qs + 4
-        && response.len() >= qs + 4
-        && query[qs..qs + 4] != response[qs..qs + 4]
-    {
+    if query.len() < qs + 4 || response.len() < qs + 4 {
         return false;
     }
-    true
+    query[qs..qs + 4] == response[qs..qs + 4]
+}
+
+/// **2.2.7（P3-11）**：DoH/DoH3 的 question 一致性校验（**大小写不敏感**）。
+///
+/// 与 [`check_0x20`] 的区别：DoH/DoH3 出站不使用 0x20 随机大小写，故 qname 按
+/// DNS 语义大小写不敏感比较；qtype/qclass 仍须逐字节一致。任何一侧 question
+/// 畸形、qd != 1、长度不足 → `false`（fail-closed：错配响应一律丢弃/重试）。
+pub fn check_question(query: &[u8], response: &[u8]) -> bool {
+    if !matches!(be_u16(query, 4), Some(1)) || !matches!(be_u16(response, 4), Some(1)) {
+        return false;
+    }
+    let qn = match extract_qname(query) {
+        Some(v) => v,
+        None => return false,
+    };
+    let rn = match extract_qname(response) {
+        Some(v) => v,
+        None => return false,
+    };
+    if !qn.eq_ignore_ascii_case(&rn) {
+        return false;
+    }
+    let qs = 12 + qn.len();
+    if query.len() < qs + 4 || response.len() < qs + 4 {
+        return false;
+    }
+    query[qs..qs + 4] == response[qs..qs + 4]
 }
 
 fn be_u16(data: &[u8], pos: usize) -> Option<u16> {
     data.get(pos..pos + 2)
         .map(|s| u16::from_be_bytes([s[0], s[1]]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pkt(name_wire: &[u8], qtype: u16) -> Vec<u8> {
+        let mut v = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        v.extend_from_slice(name_wire);
+        v.extend_from_slice(&qtype.to_be_bytes());
+        v.extend_from_slice(&CLASS_IN.to_be_bytes());
+        v
+    }
+
+    /// **P2-07 回归**：响应只有 12B 头 + 根名（13B）时，0x20 必须 fail-closed。
+    #[test]
+    fn check_0x20_rejects_short_question_segment() {
+        let q = pkt(&[0u8], 1); // 根域
+        let short_resp = {
+            let mut v = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
+            v.push(0); // 只有根名，缺 qtype/qclass
+            v
+        };
+        assert_eq!(short_resp.len(), 13);
+        assert!(
+            !check_0x20(&q, &short_resp),
+            "响应 question 段不完整必须 fail-closed"
+        );
+        // 完整 question（根名 + 4 字节）应通过。
+        let mut ok = short_resp.clone();
+        ok.extend_from_slice(&1u16.to_be_bytes());
+        ok.extend_from_slice(&CLASS_IN.to_be_bytes());
+        assert!(check_0x20(&q, &ok));
+    }
+
+    /// **P3-11 回归**：DoH/DoH3 的 question 校验大小写不敏感、qtype/qclass 严格。
+    #[test]
+    fn check_question_case_insensitive_but_type_strict() {
+        let q = pkt(&[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0], 1);
+        let mut resp = q.clone();
+        // 大小写不同（模拟上游归一化为小写/大写）→ 必须通过。
+        resp[12 + 2] = b'X';
+        assert!(check_question(&q, &resp));
+        // qtype 不同 → 必须拒绝。
+        let mut wrong_type = resp.clone();
+        let n = wrong_type.len();
+        wrong_type[n - 4] = 0;
+        wrong_type[n - 3] = 28; // AAAA
+        assert!(!check_question(&q, &wrong_type));
+        // qd != 1 → 拒绝。
+        let mut bad_qd = resp.clone();
+        bad_qd[5] = 2;
+        assert!(!check_question(&q, &bad_qd));
+        // 截断 → 拒绝（不得 panic）。
+        assert!(!check_question(&q, &resp[..resp.len() - 1]));
+        assert!(!check_question(&q[..3], &resp));
+    }
 }

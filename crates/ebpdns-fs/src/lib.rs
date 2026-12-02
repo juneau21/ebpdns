@@ -70,11 +70,12 @@ impl Default for WriteOptions {
 
 impl WriteOptions {
     /// `path.json.tmp`（`main.rs` / `api.rs` / `main_state::write_rules_source` 的历史命名）。
+    ///
+    /// **2.2.7（P3-02）**：非事务保存路径改回**唯一 tmp 名**（`<name>.<pid>.<seq>.tmp`）。
+    /// 固定 `config.json.tmp` + 无锁曾让两个并发保存互踩（一个 rename 走另一个正在写的
+    /// tmp，可能落下半份 JSON）。锁在 [`atomic_write_with`] 内统一施加。
     pub fn json_tmp() -> Self {
-        Self {
-            tmp: TmpName::WithExtension("json.tmp"),
-            ..Self::default()
-        }
+        Self::default()
     }
 
     /// `path.tmp` + 建父目录 + 失败清理（`rules_admin` / `subscribe` 的历史语义）。
@@ -145,6 +146,12 @@ pub fn atomic_write_with<F>(path: &Path, opts: &WriteOptions, fill: F) -> io::Re
 where
     F: FnOnce(&mut BufWriter<File>) -> io::Result<()>,
 {
+    // **2.2.7（P3-02）**：进程级写锁 —— 同一路径（乃至不同路径）的并发原子写串行化。
+    // 固定 tmp 名已经被去掉，但 `WithExtension`/`Suffix`/`Explicit` 策略仍可能碰撞；
+    // 这把锁是"两个写者绝不共用同一个 tmp 窗口"的最终保证。临界区只含文件 IO，
+    // 不跨 await（本函数是同步的）。
+    static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = dir_of(path);
     let tmp = tmp_path(path, &opts.tmp);
     let mut stage = "create-parent";
@@ -225,4 +232,79 @@ pub fn append_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     f.flush()?;
     f.sync_data()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "ebpdns-fs-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|x| x.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&d).expect("tmpdir");
+        d
+    }
+
+    /// **2.2.7（P3-02）回归**：并发保存同一路径不得互踩（不得产生半份 JSON / 不得报错）。
+    #[test]
+    fn concurrent_atomic_saves_do_not_clobber() {
+        let dir = tmpdir("p302");
+        let path = dir.join("config.json");
+        let bodies: Vec<String> = (0..8)
+            .map(|i| format!("{{\"writer\":{i},\"pad\":\"{}\"}}", "x".repeat(4096)))
+            .collect();
+        let mut handles = Vec::new();
+        for b in &bodies {
+            let p = path.clone();
+            let body = b.as_bytes().to_vec();
+            handles.push(std::thread::spawn(move || {
+                atomic_write_bytes(&p, &body).expect("atomic save");
+            }));
+        }
+        for h in handles {
+            h.join().expect("join");
+        }
+        // 最终文件必须是**完整且合法**的 JSON（来自其中一个写者），不能是半份。
+        let text = fs::read_to_string(&path).expect("read");
+        let v: serde_json::Value = serde_json::from_str(&text).expect("最终文件必须是合法 JSON");
+        assert!(v.get("writer").is_some(), "必须保留某个完整写入");
+        // 不留 tmp 残留（唯一命名 + 锁）。
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("readdir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "残留 tmp: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 失败回调（不 rename）时目标文件保持原样，且 cleanup_on_error 生效。
+    #[test]
+    fn failed_fill_keeps_target_and_cleans_tmp() {
+        let dir = tmpdir("p302b");
+        let path = dir.join("config.json");
+        atomic_write_bytes(&path, b"old").expect("seed");
+        let opts = WriteOptions::appended(".tmp");
+        let err = atomic_write_with(&path, &opts, |_w| Err(io::Error::other("boom")));
+        assert!(err.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old", "目标文件必须原样");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "cleanup_on_error 应删除 tmp: {leftovers:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

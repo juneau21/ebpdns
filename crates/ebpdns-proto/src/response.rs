@@ -268,6 +268,102 @@ pub fn build_udp_response_into(c: &UdpResp<'_>, out: &mut Vec<u8>) -> Option<()>
     Some(())
 }
 
+/// **2.2.7（P1-02）**：TCP 响应构造 —— **不按 UDP 语义截断**。
+///
+/// 与 [`build_udp_response_into`] 的区别（RFC 7766）：
+/// * 不使用 `MAX_ANSWERS` 编排上限（按实际 RRset 全量编码）；
+/// * 不按客户端 EDNS bufsize 截断，**不置 TC**（除非整帧超过 DNS/TCP 的 65535 B 上限）；
+/// * 保留 question 回显与 OPT（TCP 上的 EDNS 仍合法）。
+///
+/// 返回 `None` 仅当查询报文 < 12 字节（调用方据此回 SERVFAIL）。
+pub fn build_tcp_response_into(c: &UdpResp<'_>, out: &mut Vec<u8>) -> Option<()> {
+    out.clear();
+    if c.raw_query.len() < 12 {
+        return None;
+    }
+    let qbytes: &[u8] = c.qbytes.unwrap_or(&[]);
+    let info = match c.edns_info {
+        Some(info) => info.clone(),
+        None => crate::edns::question_edns_info(c.raw_query),
+    };
+    let has_opt = info.opt_bytes.is_some();
+    let opt = info.opt_bytes.unwrap_or_default();
+    let opt_len = opt.len();
+    let ar_count: u16 = if has_opt { 1 } else { 0 };
+    let enc_owner: Vec<u8> = match c.enc_owner {
+        Some(b) => b.to_vec(),
+        None => match c.owner_name {
+            Some(n) => encode_name(n).unwrap_or_else(|_| vec![0]),
+            None => vec![0],
+        },
+    };
+    // DNS over TCP 的 2 字节长度前缀限制单帧 ≤ 65535 字节。
+    const TCP_MAX_MESSAGE: usize = 65_535;
+    let mut body: Vec<u8> = Vec::with_capacity(qbytes.len() + c.answers.len() * 32);
+    body.extend_from_slice(qbytes);
+    let mut kept = 0usize;
+    let mut truncated = false;
+    for a in c.answers {
+        let chunk = build_response_body_answers(
+            std::slice::from_ref(a),
+            c.owner_name,
+            c.fallback_type,
+            c.ttl_override,
+            Some(&enc_owner),
+        )
+        .0;
+        if chunk.is_empty() {
+            continue;
+        }
+        if 12 + body.len() + chunk.len() + opt_len > TCP_MAX_MESSAGE {
+            // 仅当单个 RRset 超过 TCP 帧上限时才置 TC（客户端会改用 AXFR/分片查询，
+            // 而不是像 UDP 那样"8 条就截断"）。
+            truncated = true;
+            break;
+        }
+        body.extend(chunk);
+        kept += 1;
+    }
+    let header = build_response_header(c.raw_query, c.rcode, kept as u16, truncated, ar_count)?;
+    out.reserve(header.len() + body.len() + opt_len);
+    out.extend(header);
+    out.extend(body);
+    out.extend(opt);
+    Some(())
+}
+
+/// **2.2.7（P1-02）**：TCP 响应构造（返回新 `Vec`，供完整解析路径使用）。
+pub fn build_tcp_response(c: &UdpResp<'_>) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(1024);
+    build_tcp_response_into(c, &mut out)?;
+    Some(out)
+}
+
+/// **2.2.7（P3-07）**：EDNS version ≠ 0 的 **BADVERS** 响应（RFC 6891 §6.1.3）。
+///
+/// 头 `rcode` 低 4 位为 0（NOERROR），扩展 rcode 高 8 位 = 1（BADVERS=16）；
+/// 回显 question，并带一个 OPT（version=0，告知服务端支持的版本）。
+pub fn build_badvers_response(query: &[u8]) -> Option<Vec<u8>> {
+    if query.len() < 12 {
+        return None;
+    }
+    let info = question_edns_info(query);
+    let qbytes = info.qbytes.unwrap_or_default();
+    let qd_count: u16 = if qbytes.is_empty() { 0 } else { 1 };
+    let header = build_response_header_qd(query, 0, qd_count, 0, false, 1)?;
+    let mut opt = crate::edns::build_opt_rr(1232, &[]);
+    // OPT TTL = ext-rcode(1) + version(1) + flags(2)。
+    if opt.len() >= 9 {
+        opt[5] = 1; // extended rcode = 1 → BADVERS(16)
+        opt[6] = 0; // version = 0
+    }
+    let mut out = Vec::with_capacity(header.len() + qbytes.len() + opt.len());
+    out.extend(header);
+    out.extend(qbytes);
+    out.extend(opt);
+    Some(out)
+}
+
 /// 基于请求报文构造响应。answers: `{rtype, value, ttl?, name?}`。
 #[allow(clippy::too_many_arguments)]
 pub fn build_response(
@@ -602,5 +698,93 @@ mod tests {
             "rcode 不得污染保留位之外的位（Python 只做 &0x0F）"
         );
         assert_eq!(flags_of(&masked) & FLAG_AA, 0, "AA 不得由 rcode 置位");
+    }
+
+    /// **2.2.7（P1-02）回归**：TCP 响应必须取全 >8 条 RRset 且 **TC=0**；
+    /// UDP 仍按 `MAX_ANSWERS` 截断并置 TC（既有一致性不变）。
+    #[test]
+    fn tcp_response_keeps_all_answers_and_never_sets_tc() {
+        // EDNS 4096：确保 UDP 路径的截断来自 MAX_ANSWERS（而不是 512 B）。
+        let (q, _) = crate::query::build_query(
+            "example.com",
+            16,
+            Some(0x7777),
+            true,
+            None,
+            Some(4096),
+            false,
+        )
+        .expect("build query");
+        let values: Vec<String> = (0..9)
+            .map(|i| format!("v=spf1 ip4:192.0.2.{} ~all", i))
+            .collect();
+        let ans: Vec<AnswerInput<'_>> = values
+            .iter()
+            .map(|v| AnswerInput {
+                name: None,
+                rtype: 16,
+                value: v.as_str(),
+                ttl: Some(60),
+            })
+            .collect();
+        let base = UdpResp {
+            raw_query: &q,
+            qbytes: None,
+            answers: &ans,
+            rcode: 0,
+            abody: None,
+            abody_count: None,
+            owner_name: Some("example.com"),
+            fallback_type: 16,
+            ttl_override: None,
+            bufsize_cap: None,
+            force_truncated: false,
+            enc_owner: None,
+            edns_info: None,
+        };
+        let mut out = Vec::new();
+        build_tcp_response_into(&base, &mut out).expect("tcp response");
+        assert_eq!(
+            an_of(&out),
+            9,
+            "TCP 必须返回全部 9 条 TXT：len={}",
+            out.len()
+        );
+        assert_eq!(flags_of(&out) & FLAG_TC, 0, "TCP 不得置 TC");
+
+        // 同一份 answers 走 UDP：仍被 MAX_ANSWERS 截断并置 TC。
+        let mut udp = Vec::new();
+        build_udp_response_into(&base, &mut udp).expect("udp response");
+        assert_eq!(an_of(&udp), MAX_ANSWERS as u16, "UDP 编排上限不变");
+        assert_ne!(flags_of(&udp) & FLAG_TC, 0, "UDP 超限必须置 TC");
+    }
+
+    /// **2.2.7（P3-07）回归**：BADVERS 响应的扩展 rcode 必须为 1（16），version=0。
+    #[test]
+    fn badvers_response_sets_extended_rcode_and_version_zero() {
+        let (mut q, _) = crate::query::build_query(
+            "example.com",
+            1,
+            Some(0x8888),
+            true,
+            None,
+            Some(1232),
+            false,
+        )
+        .expect("build query");
+        // 查询 OPT 是末尾 11 字节（无 options）：name(1)+type(2)+class(2)+ttl(4)+rdlen(2)。
+        let opt = q.len() - 11;
+        q[opt + 6] = 1; // version=1
+        let r = build_badvers_response(&q).expect("badvers");
+        assert_eq!(an_of(&r), 0);
+        assert_eq!(
+            flags_of(&r) & FLAG_RCODE_MASK,
+            0,
+            "头 rcode 低 4 位必须为 0"
+        );
+        assert_eq!(ar_of(&r), 1, "必须带 OPT RR");
+        let ropt = r.len() - 11;
+        assert_eq!(r[ropt + 5], 1, "extended rcode 必须为 1(BADVERS=16)");
+        assert_eq!(r[ropt + 6], 0, "响应 EDNS version 必须为 0");
     }
 }
