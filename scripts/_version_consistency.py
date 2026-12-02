@@ -111,6 +111,14 @@ for rel in ("packaging/install.sh", "docs/PACKAGING.md", "README.md"):
     hits = sorted({m for pat in PKG_PATS for m in pat.findall(text)})
     (ok if hits == [V] else bad)("%s package names" % rel, "found=%s want=[%r]" % (hits, V))
 
+# **2.3.9（P3-03）**：`packaging/install.sh` 的**横幅**（`# ebpdns vX 安装脚本`）此前不受
+# 任何门禁覆盖 —— 升版只改包名、不改横幅时，交付的安装脚本会带旧版本号而全绿。它是
+# "七处"的第 5 处（install.sh）的第二种形态，不新增"处"数。
+_ib = read("packaging/install.sh")
+_m = re.search(r"^# ebpdns v([0-9][0-9.]*) ", _ib, re.M)
+got = _m.group(1) if _m else None
+(ok if got == V else bad)("install.sh banner", "v%s want v%s" % (got, V))
+
 md = read("docs/PACKAGING.md")
 m = re.search(r"适用范围：ebpdns\s+([0-9][0-9.]*)", md)
 got = m.group(1) if m else None
@@ -196,6 +204,35 @@ for rel in DOC_FILES:
         rules_fails.append(rel)
 
 # ---------------------------------------------------------------------------------------------
+# **2.3.8（P3-06）：随包补丁名必须与版本一起派生**（`2.3.7` -> `PATCH-237.patch`）
+# ---------------------------------------------------------------------------------------------
+# 2.3.7 的 P3-06 把补丁名从"硬编码"改成按 `Cargo.toml` 版本派生，但只落在**交付链**
+# （`make_packages_221r2.sh` / `_pack_verify.py`）。`docs/PACKAGING.md` 与 `PATCH-INFO.txt`
+# 里的补丁名仍是**手改**：升版漏改不会有任何门禁发现（`_doc_counts.py` 只查数字），
+# 于是会出现"文档写 PATCH-237、包内是 PATCH-238"。这里把两处也钉成硬断言：
+#   ① 必须出现 `PATCH-<本版>.patch`；
+#   ② 不得出现其它 `PATCH-<数字>.patch`（陈旧名 = 漏改）。
+PATCH_NAME = "PATCH-%s.patch" % V.replace(".", "")
+patch_fails = []
+for rel in ("docs/PACKAGING.md", "PATCH-INFO.txt"):
+    try:
+        body = read(rel)
+    except OSError as e:
+        print("  FAIL  %-34s unreadable: %s" % ("patch name " + rel, e))
+        patch_fails.append(rel)
+        continue
+    hits = sorted(set(re.findall(r"PATCH-\d+\.patch", body)))
+    stale = [h for h in hits if h != PATCH_NAME]
+    if PATCH_NAME in hits and not stale:
+        print("  PASS  %-34s %s" % ("patch name " + rel, PATCH_NAME))
+    else:
+        print(
+            "  FAIL  %-34s want=%s found=%s stale=%s"
+            % ("patch name " + rel, PATCH_NAME, hits, stale)
+        )
+        patch_fails.append(rel)
+
+# ---------------------------------------------------------------------------------------------
 # **2.1.26：第三条文档契约（单文件）** —— 包内清单自校验必须在 `docs/PACKAGING.md` 逐字出现
 # ---------------------------------------------------------------------------------------------
 # 背景（2.1.25 交付报告 §13① 的登记项）：树内/包内清单曾按不同作用域各存一份，
@@ -265,8 +302,7 @@ if notes:
 if fails:
     print("VERSION_CONSISTENCY=FAIL (%d): %s" % (len(fails), fails))
     sys.exit(1)
-print("VERSION_CONSISTENCY=PASS (7 locations, all == %s)" % V)
-if doc_fails or rules_fails or manifest_doc_fails or proposal_fails:
+if doc_fails or rules_fails or manifest_doc_fails or proposal_fails or patch_fails:
     if doc_fails:
         print("DOC_CONSTRAINTS=FAIL (%d): %s" % (len(doc_fails), doc_fails))
     if rules_fails:
@@ -275,9 +311,16 @@ if doc_fails or rules_fails or manifest_doc_fails or proposal_fails:
         print("MANIFEST_SCOPE_DOC=FAIL (%d): %s" % (len(manifest_doc_fails), manifest_doc_fails))
     if proposal_fails:
         print("PROPOSAL_SCOPE=FAIL (%d): %s" % (len(proposal_fails), proposal_fails))
+    if patch_fails:
+        print("PATCH_NAME=FAIL (%d): %s" % (len(patch_fails), patch_fails))
     sys.exit(1)
+# **2.3.9（P3-04）**：所有硬门通过后才打印 PASS 行。2.3.8 在 PATCH_NAME/DOC 检查**之前**
+# 就打印 `VERSION_CONSISTENCY=PASS` —— 一个因补丁名陈旧而 rc=1 的运行仍会留下 PASS 行，
+# 日志/报告摘录会把它当成"门禁通过"的证据（实测见 ADVERSARIAL-238B 报告 P3-04）。
+print("VERSION_CONSISTENCY=PASS (7 locations, all == %s)" % V)
 print("DOC_CONSTRAINTS=PASS (%d files, 2 markers each)" % len(DOC_FILES))
 print("RULES_CONTRACT=PASS (%d files)" % len(DOC_FILES))
 print("MANIFEST_SCOPE_DOC=PASS (1 file)")
+print("PATCH_NAME=PASS (%s)" % PATCH_NAME)
 print("PROPOSAL_SCOPE=PASS (%d files, version-independent)" % len(proposal_files))
 

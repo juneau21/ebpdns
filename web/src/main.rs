@@ -321,10 +321,10 @@ fn Topbar() -> impl IntoView {
             role="status"
             aria-live="polite"
             style:display=move || {
-                if app.errs.get().banner().is_some() { "block" } else { "none" }
+                if app.errs.get().banner_on(app.route.get()).is_some() { "block" } else { "none" }
             }
         >
-            {move || app.errs.get().banner().unwrap_or_default()}
+            {move || app.errs.get().banner_on(app.route.get()).unwrap_or_default()}
         </div>
     }
 }

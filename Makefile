@@ -8,7 +8,7 @@ export PATH := $(HOME)/.cargo/bin:$(PATH)
 
 # 版本单一来源 = 根 Cargo.toml 的 [workspace.package] version（见 README「版本」）。
 # 改版本时本行、packaging/install.sh、systemd Description、README 必须同步。
-PKG      := ebpdns-2.2.6
+PKG      := ebpdns-2.5.6
 WEB_DIR  := web
 DIST     := $(WEB_DIR)/dist
 

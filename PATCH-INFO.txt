@@ -1,0 +1,35 @@
+ebpdns 2.5.6 补丁包说明
+========================================
+
+本补丁 = 2.5.5 源码包 -> 2.5.6 源码树（相对路径应用）：
+  git apply PATCH-256.patch
+
+**自排除/外部输入口径（2.5.0/P3-09 同型；2.5.6 加严）**：补丁不可能包含自身，也不包含出包后
+生成的包内清单；另有两项**构建输入**不属于文本补丁：
+  * `packaging/prev/ebpdns-2.5.5-src.tar.gz`（101,828,432 B ≈ 97.1 MiB 上一版源码包，二进制体积）
+  * `packaging/prev/patches/patch256_rebuild.py.xz`（由 2.5.6 源码树生成）
+`git apply` 只改文本文件，**不会删除** 2.5.5 的 prev 两项二进制；正确步骤：
+  apply → 删除 `packaging/prev/` 下 2.5.5 的两项 → 放入上述两项 → 用 `scripts/_manifest.py`
+  重新生成 `_md5_package.txt`。
+完成这些步骤后，与 `ebpdns-2.5.6-src.tar.gz` 的**全部差异**恰为这四项（补丁自身、清单、
+prev 两文件）；2.5.6 的 publish 门禁按此口径做全树 0 差异（不再排除 prev）。
+逐字节权威 = `ebpdns-2.5.6-src.tar.gz`，或
+  * `packaging/prev/patches/patch256_rebuild.py`（离线重建：解 2.5.5 源码包 -> 运行脚本；
+    脚本同样不生成 prev 两项与 `_md5_*.txt`，门禁按相同口径比对）。
+
+2.5.6 变更（2.5.5 对抗审查修复；P0 未动；版本七处 -> 2.5.6）：
+  * **P3-01（文档事实）**：上一版源码包大小改为实测 **101,828,432 B**（2.5.5 的
+    PATCH-INFO/PACKAGING 只给近似值，与 `packaging/prev/ebpdns-2.5.4-src.tar.gz` 的
+    98,834,999 B 不符）。
+  * **P3-02（补丁口径）**：明确 `git apply` 不删除 prev 二进制；四项合法差异只在
+    "apply + 删除旧 prev + materialize + 重生成清单" 后成立。
+  * **P3-03（测试强度）**：分片路由测试改走 `cache_put` 真实路径，断言条目落在
+    `shard_index` 选中的分片（仅测私有 helper 的旧测试无法发现 call site 绕开路由）。
+  * **P3-04（代码注释）**：`ShardedRuleCache::route` 注释改为 "2.5.4（含更早版本）用固定
+    密钥 `DefaultHasher`"；2.5.4 本版即该实现的最后一版。
+  * **P3-05（交付脚本）**：2.5.5 的 `rollback255.sh` 头注释误写 "from 2.5.5 to 2.5.5"；
+    2.5.6 的回滚脚本按 "2.5.6 -> 2.5.5" 生成并在回滚前断言版本/哈希。
+  * **保留（未改）**：A1、A2、A3、R1、T1 的其余部分；模板 P0 未动
+    （81 键，md5 b07d0d99...）。
+  * 证据：perf/ADVERSARIAL-256-REPORT.md、perf/ADVERSARIAL-256-FINAL.md、
+    perf/FIX-2.5.6-REPORT.md、perf/dist-256/。

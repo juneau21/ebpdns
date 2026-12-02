@@ -10,6 +10,7 @@
 
 use crate::api;
 use crate::fmt;
+use crate::poll;
 use crate::state::{App, NoteKind};
 use leptos::prelude::*;
 use serde_json::{json, Map, Value};
@@ -3089,7 +3090,8 @@ fn dom_ev_num(ev: &leptos::ev::Event) -> f64 {
 #[component]
 fn CardConn() -> impl IntoView {
     let app = expect_context::<App>();
-    let token0 = api::get_token();
+    // **2.2.7（P3-12）**：不再把已保存的 token 回填进输入框（避免 DOM 明文）。
+    // 状态由 `#api-token-status` / `/api/status` 的连通性体现。
 
     view! {
         <div class="card" id="conn-card">
@@ -3101,7 +3103,7 @@ fn CardConn() -> impl IntoView {
                 <div class="cfg-row">
                     <div class="lab">
                         "API Token"
-                        <small>"后端配置了 api.token 时必填 · 仅存本浏览器(localStorage), 随 Authorization: Bearer 头发送 · 留空=不携带认证头"</small>
+                        <small>"后端配置了 api.token 时必填 · 仅存本浏览器会话(sessionStorage), 随 Authorization: Bearer 头发送 · 留空=不携带认证头"</small>
                     </div>
                     <div class="val" style="flex:2.4;min-width:0">
                         <div style="display:flex;gap:8px;align-items:center">
@@ -3113,7 +3115,7 @@ fn CardConn() -> impl IntoView {
                                 spellcheck="false"
                                 autocomplete="off"
                                 style="flex:1;min-width:0;font-family:var(--font-mono)"
-                                prop:value=token0
+                                prop:value=""
                                 on:keydown=move |ev| {
                                     if ev.key() == "Enter" {
                                         act_save_token(app);
@@ -3143,7 +3145,7 @@ fn CardConn() -> impl IntoView {
                 <div class="cfg-row">
                     <div class="lab">
                         <small style="color:var(--amber)">
-                            "安全提示: Token 以明文存于本浏览器 localStorage(跨会话持久化、同源脚本/扩展可读)。 若把 api.host 改为 0.0.0.0 且走明文 HTTP,Bearer 头会在局域网明文传输可被嗅探—— token 泄露=控制台完全控制上游/规则。请仅在可信网络使用, 或经 HTTPS/反代暴露。"
+                            "安全提示: Token 仅存于本浏览器 sessionStorage(关闭标签页即清除; 不回填页面)。 出厂模板 api.host=0.0.0.0 且 api.token 为空(P0 按用户要求保留), 明文 HTTP 下 Bearer 头会在局域网明文传输可被嗅探—— token 泄露=控制台完全控制上游/规则。请设置强 token 并仅在可信网络使用, 或经 HTTPS/反代暴露。"
                         </small>
                     </div>
                 </div>
@@ -4048,7 +4050,10 @@ fn act_save_token(app: App) {
         match api::status().await {
             Ok(_) => {
                 app.token_status.set("已配置 · 连通正常".into());
-                app.note_set("Token 验证通过", NoteKind::Ok);
+                app.note_set("Token 验证通过 · 正在恢复数据刷新", NoteKind::Ok);
+                // **2.2.7（P1-01）**：立即唤醒轮询循环。若此前处于 401 探测模式，
+                // 循环会在下一次探测里发现 `status` 成功并自动恢复（4s 内必有请求）。
+                poll::kick();
             }
             Err(e) => {
                 if e.is_auth_error {

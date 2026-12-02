@@ -178,14 +178,20 @@ echo "  bytecode caches left in tree = $(find "$ROOT" -name '*.py[co]' -o -name 
 
 mkdir -p "$OUT"
 rm -rf "$STAGE"
-mkdir -p "$STAGE"/bin "$STAGE"/web "$STAGE"/systemd "$STAGE"/etc/ebpdns
+mkdir -p "$STAGE"/bin "$STAGE"/web "$STAGE"/systemd "$STAGE"/etc/ebpdns "$STAGE"/tools
 install -m 0755 "$BIN" "$STAGE/bin/ebpdns"
 cp -a "$DIST/." "$STAGE/web/"
 install -m 0755 "$ROOT/packaging/install.sh" "$STAGE/install.sh"
+install -m 0755 "$ROOT/tools/deploy-bin.sh" "$STAGE/tools/deploy-bin.sh"
 install -m 0644 "$ROOT/packaging/systemd/ebpdns.service" "$STAGE/systemd/ebpdns.service"
 install -m 0644 "$ROOT/packaging/etc/ebpdns/config.json" "$STAGE/etc/ebpdns/config.json"
 install -m 0644 "$ROOT/LICENSE" "$STAGE/LICENSE"
 install -m 0644 "$ROOT/NOTICE" "$STAGE/NOTICE"
+install -m 0644 "$ROOT/PATCH-INFO.txt" "$STAGE/PATCH-INFO.txt"
+# **2.3.7（P3-06）**：补丁名随版本派生（`2.3.7` -> `PATCH-237.patch`），不再硬编码 2.3.6。
+PATCH_FILE="PATCH-${VERSION//./}.patch"
+[ -f "$ROOT/$PATCH_FILE" ] || { echo "缺少随包补丁 $ROOT/$PATCH_FILE" >&2; exit 1; }
+install -m 0644 "$ROOT/$PATCH_FILE" "$STAGE/$PATCH_FILE"
 
 # **2.2.0**：prod 包还交付 12 份 docs/*.md 与 BUILD_INFO.txt（_pack_verify.py 的
 # ALLOWED 集合与清单行数均由 _pack_verify.py 动态判定）。2.1.50 时代的脚本没有这两步，直接打包会在
@@ -201,8 +207,8 @@ UPS_ENABLED="$(python3 -c "import json,sys;print(sum(1 for u in json.load(open(s
   echo "binary_md5=$(md5sum "$BIN" | cut -d" " -f1)"
   echo "web_wasm_bytes=$(stat -c %s "$STAGE/web/app_bg.wasm")"
   echo "web_wasm_md5=$(md5sum "$STAGE/web/app_bg.wasm" | cut -d" " -f1)"
-  echo "config_template_keys=80"
-  echo "api_config_keys=82"
+  echo "config_template_keys=81"
+  echo "api_config_keys=83"
   echo "upstreams_total=$UPS_TOTAL"
   echo "upstreams_enabled=$UPS_ENABLED"
   echo "upstream_protocols=doh/doh3"

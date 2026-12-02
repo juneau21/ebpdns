@@ -157,6 +157,35 @@ pub struct DataErrs {
 }
 
 impl DataErrs {
+    /// 该错误端点是否**当前路由**仍会轮询（用于横幅/清理）。
+    fn needed_on_route(ep: &str, route: Route) -> bool {
+        match ep {
+            "status" => true,
+            "snapshot" => route == Route::Telemetry,
+            "pipeline" | "logs" => route == Route::Pipeline,
+            _ => false,
+        }
+    }
+
+    /// **2.2.7（P2-12）**：路由切换时清掉**非当前路由**的错误（离开的页面不再轮询，
+    /// 其 err 永远等不到 `err_clear`，会把横幅永久固化在旧错误上）。
+    pub fn retain_for_route(&mut self, route: Route) -> bool {
+        let mut changed = false;
+        macro_rules! keep {
+            ($field:ident, $ep:expr) => {
+                if self.$field.is_some() && !Self::needed_on_route($ep, route) {
+                    self.$field = None;
+                    changed = true;
+                }
+            };
+        }
+        keep!(status, "status");
+        keep!(snapshot, "snapshot");
+        keep!(pipeline, "pipeline");
+        keep!(logs, "logs");
+        changed
+    }
+
     /// 写某个端点的失败原因（空串也当作失败原因，避免"有错但不显示"）。
     pub fn set(&mut self, ep: &str, msg: impl Into<String>) {
         let m = Some(msg.into());
@@ -182,21 +211,27 @@ impl DataErrs {
 
     /// 顶栏横幅文案：`None` = 全部正常；`Some` = 「数据不可用：<端点> <原因>」。
     ///
+    /// **2.2.7（P2-12）**：只渲染**当前路由** `needed_on` 的端点（离开的页面不再轮询，
+    /// 其错误已由 `retain_for_route` 清理；这里再做一层渲染过滤，双保险）。
+    ///
     /// 只报**第一条**（status > snapshot > pipeline > logs）：顶栏是单行，逐条挤在一起
     /// 反而看不清；完整原因在各自页面/配置页的提示里。
-    pub fn banner(&self) -> Option<String> {
-        let (name, msg) = if let Some(m) = &self.status {
-            ("/api/status", m)
-        } else if let Some(m) = &self.snapshot {
-            ("/api/snapshot", m)
-        } else if let Some(m) = &self.pipeline {
-            ("/api/pipeline", m)
-        } else if let Some(m) = &self.logs {
-            ("/api/logs", m)
-        } else {
-            return None;
-        };
-        Some(format!("数据不可用：{name} {msg}"))
+    pub fn banner_on(&self, route: Route) -> Option<String> {
+        let cands: [(&str, &str, Option<&String>); 4] = [
+            ("status", "/api/status", self.status.as_ref()),
+            ("snapshot", "/api/snapshot", self.snapshot.as_ref()),
+            ("pipeline", "/api/pipeline", self.pipeline.as_ref()),
+            ("logs", "/api/logs", self.logs.as_ref()),
+        ];
+        for (ep, name, msg) in cands {
+            if !DataErrs::needed_on_route(ep, route) {
+                continue;
+            }
+            if let Some(m) = msg {
+                return Some(format!("数据不可用：{name} {m}"));
+            }
+        }
+        None
     }
 }
 
@@ -321,6 +356,14 @@ impl App {
         let before = cur.clone();
         cur.clear(ep);
         if cur != before {
+            self.errs.set(cur);
+        }
+    }
+
+    /// **2.2.7（P2-12）**：路由切换 ⇒ 清掉非当前路由的错误（横幅只用当前路由 needed_on）。
+    pub fn err_retain_route(&self, route: Route) {
+        let mut cur = self.errs.get_untracked();
+        if cur.retain_for_route(route) {
             self.errs.set(cur);
         }
     }
@@ -453,24 +496,59 @@ mod tests {
     #[test]
     fn data_errs_banner_shows_endpoint_and_reason() {
         let mut e = DataErrs::default();
-        assert_eq!(e.banner(), None, "全绿时不得有横幅");
+        assert_eq!(e.banner_on(Route::Pipeline), None, "全绿时不得有横幅");
         e.set(
             "snapshot",
             "/api/snapshot 响应解析失败（数据不可用）: missing field `cache`",
         );
-        let b = e.banner().expect("有失败必须有横幅");
+        // 非遥测页不显示 snapshot 的横幅（P2-12）。
+        assert_eq!(e.banner_on(Route::Pipeline), None);
+        let b = e
+            .banner_on(Route::Telemetry)
+            .expect("遥测页有失败必须有横幅");
         assert!(b.starts_with("数据不可用："), "{b}");
         assert!(b.contains("/api/snapshot"), "必须带端点名：{b}");
         assert!(b.contains("missing field"), "必须带原因：{b}");
         // 优先级：status 压过 snapshot。
         e.set("status", "请求失败: timeout");
-        assert!(e.banner().unwrap().contains("/api/status"));
+        assert!(e
+            .banner_on(Route::Telemetry)
+            .unwrap()
+            .contains("/api/status"));
         e.clear("status");
         assert!(
-            e.banner().unwrap().contains("/api/snapshot"),
+            e.banner_on(Route::Telemetry)
+                .unwrap()
+                .contains("/api/snapshot"),
             "清掉 status 后必须回落到 snapshot"
         );
         e.clear("snapshot");
-        assert_eq!(e.banner(), None, "全部恢复后横幅必须消失");
+        assert_eq!(
+            e.banner_on(Route::Telemetry),
+            None,
+            "全部恢复后横幅必须消失"
+        );
+    }
+
+    /// **2.2.7（P2-12）回归**：路由切换清理非当前路由的错误；横幅只显示当前路由的端点。
+    #[test]
+    fn route_switch_retains_only_current_route_errors() {
+        let mut e = DataErrs::default();
+        e.set("status", "x");
+        e.set("pipeline", "p");
+        e.set("logs", "l");
+        e.set("snapshot", "s");
+        // 切到配置页：只保留 status（snapshot/pipeline/logs 全部离开）。
+        assert!(e.retain_for_route(Route::Config));
+        assert_eq!(e.status.as_deref(), Some("x"));
+        assert!(e.snapshot.is_none() && e.pipeline.is_none() && e.logs.is_none());
+        assert!(e.banner_on(Route::Config).unwrap().contains("/api/status"));
+        // 再切到遥测页：snapshot 已清（不会显示陈旧错误）。
+        assert!(e
+            .banner_on(Route::Telemetry)
+            .unwrap()
+            .contains("/api/status"));
+        e.clear("status");
+        assert_eq!(e.banner_on(Route::Telemetry), None);
     }
 }

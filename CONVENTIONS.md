@@ -108,7 +108,7 @@
   （`state_persist`）永远只读：开放写入等于允许任意路径读写或制造"配置说开了、实际没开"。
 - 保存顺序：校验 → 写盘（原子）→ 内存替换 → 规则索引重建 → reload hook；
   任一步失败按**原始字节**回滚。
-- `config_version` 恒为 **3**，由 `migrate_cfg` / `migrate-config` 维护，属只读键；手工改会让
+- `config_version` 恒为 **4**，由 `migrate_cfg` / `migrate-config` 维护，属只读键；手工改会让
   "旧二进制跑新配置"的保护失效。
 
 ## 13. Web

@@ -124,6 +124,9 @@ fn base_tooltip(trigger: &str, formatter: &str) -> Value {
     json!({
         "trigger": trigger,
         "confine": true,
+        // **2.2.7（P3-12）**：tooltip 用 canvas 富文本渲染，**不解析 HTML** ——
+        // 上游名等写权限可控字段即使含 `<img onerror=…>` 也不会执行。
+        "renderMode": "richText",
         "formatter": formatter,
         "backgroundColor": "#0d141e",
         "borderColor": "#2a3b4f",
@@ -209,7 +212,7 @@ pub fn hit_opt(labels: &[String], data: &[f64]) -> Value {
         data,
         "#2ee6c8",
         Some("{value}%"),
-        "{b}<br/>命中率 <b>{c}%</b>",
+        "{b}\n命中率 {c}%",
         json!({ "min": 0, "max": 100 }),
     )
 }
@@ -221,7 +224,7 @@ pub fn qps_opt(labels: &[String], data: &[f64]) -> Value {
         data,
         "#5b8def",
         None,
-        "{b}<br/>吞吐 <b>{c} QPS</b>",
+        "{b}\n吞吐 {c} QPS",
         json!({ "min": 0, "minInterval": 0 }),
     )
 }
@@ -233,7 +236,7 @@ pub fn lat_opt(labels: &[String], data: &[f64]) -> Value {
         data,
         "#ffb454",
         Some("{value}ms"),
-        "{b}<br/>平均延迟 <b>{c} ms</b>",
+        "{b}\n平均延迟 {c} ms",
         json!({ "min": 0, "minInterval": 0 }),
     )
 }
@@ -241,7 +244,7 @@ pub fn lat_opt(labels: &[String], data: &[f64]) -> Value {
 /// `chartQtypesOpt` —— 查询类型分布环形图。
 pub fn qtypes_opt(a: f64, aaaa: f64, other: f64) -> Value {
     with_base(json!({
-        "tooltip": base_tooltip("item", "{b}: <b>{c}</b> 次 ({d}%)"),
+        "tooltip": base_tooltip("item", "{b}: {c} 次 ({d}%)"),
         "legend": { "orient": "vertical", "right": 4, "top": "middle",
                     "textStyle": { "color": "#b8c6d6", "fontSize": 12, "fontFamily": MONO },
                     "itemWidth": 14, "itemHeight": 10, "itemGap": 16 },
@@ -312,7 +315,7 @@ pub fn up_opt_msg(bars: &[UpBar], empty_msg: &str) -> Value {
         "series": [{ "type": "bar", "data": data, "barWidth": 10, "barCategoryGap": "82%",
                      "label": { "show": true, "position": "right", "color": "#93a2b3",
                                 "fontSize": 11, "formatter": "{c} ms", "fontFamily": MONO } }],
-        "tooltip": base_tooltip("item", "{b}<br/>平均延迟 <b>{c} ms</b>")
+        "tooltip": base_tooltip("item", "{b}\n平均延迟 {c} ms")
     }));
     // v2.1.8：一条可画的上游都没有时（全部被禁用且从未查询），在画布中央写一句提示，
     // 而不是把一张空坐标轴留在卡片里（用户会读成"卡片坏了"）。

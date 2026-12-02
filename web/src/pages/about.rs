@@ -47,8 +47,8 @@ pub fn AboutPage() -> impl IntoView {
                         " 收窄到 "
                         <code>"127.0.0.1:53"</code>
                         "），命中时直接回包（快路径），未命中进入 SmartDNS 式解析引擎："
-                        <b>"六协议上游"</b>
-                        "（UDP/TCP/DoH/DoH3 四协议真实实现；DoT/DoQ 已于 2.2.0 移除）多路并发，"
+                        <b>"四协议上游"</b>
+                        "（UDP/TCP/DoH/DoH3 真实实现；DoT/DoQ 已于 2.2.0 移除）多路并发，"
                         <b>"按实测延迟/权重排序、域名分流、CNAME 链展开、TTL 预取"</b>
                         "；结果回填缓存并落盘持久化。内置 "
                         <b>"缓存投毒防护"</b>
@@ -60,7 +60,12 @@ pub fn AboutPage() -> impl IntoView {
                         <b>"双栈智能"</b>
                         "（有 A 记录才屏蔽 AAAA，纯 v6 不误伤）。整套运行"
                         <b>"无需内核权限"</b>
-                        "。本版本不含内核态缓存；DNS 全部在用户态处理。"
+                        "。本版本不含内核态缓存；DNS 全部在用户态处理。全新安装可由安装器在默认路由接口自动"
+                        "配置一个 ULA（fd..::1/64）并由 ebpdns-ula.service 持久化；ULA 记录保存在 root-only "
+                        "目录（/etc/ebpdns-ula/，root:root 0700 / 记录 0600），服务账号不可写；2.5.0 起默认升级也"
+                        "会把旧 ExecStop unit 重写为无 ExecStop 模板（地址/记录保留），地址删除只由 install.sh "
+                        "uninstall 显式授权；迁移/重建只从 root-owned managed unit 的 ExecStart 取证"
+                        "（旧 /etc/ebpdns/ula.addr 不再被读取或信任）。"
                     </p>
                 </div>
             </div>
@@ -161,9 +166,19 @@ pub fn AboutPage() -> impl IntoView {
                                 <code>"udp6/tcp6 = [::]:53"</code>
                                 "（即对外监听；"
                                 <code>"127.0.0.1"</code>
-                                " 只是配置缺失或解析失败时的回退值并会打 WARN），需对外提供服务时请设置 "
+                                " 只是配置缺失或解析失败时的回退值并会打 WARN）。"
+                                <b>"P0 安全告警（按用户要求保留出厂默认）"</b>
+                                "：随包模板为 "
+                                <code>"api.host=\"0.0.0.0\""</code>
+                                " 且 "
+                                <code>"api.token=\"\""</code>
+                                "，全新安装后任何能访问 8353 的主机都可无认证操作控制面；生产必须设置强 "
                                 <code>"api.token"</code>
-                                " 并把监听收窄到内网地址。DoH3 的 QPACK/H3 编码由单元测试向量与 QPACK 解码器交叉验证，并对 dns.alidns.com:443 完成真实往返回归。**2.2.0 起 DoT/DoQ 已移除**（配置/启动/API 三入口拒绝，不静默降级）。"
+                                " 或把监听收窄到内网/回环。ULA 记录由安装器写在 "
+                                <code>"/etc/ebpdns-ula/ula.addr"</code>
+                                "（root:root 0700 目录 + root:root 0600 记录），服务账号不可写；2.4.8 起旧 "
+                                <code>"/etc/ebpdns/ula.addr"</code>
+                                "（2.4.4 的 0640 记录可被服务账号伪造）不再被读取或信任，只做存在性提示、原文件保留；迁移/重建只从 root-owned managed unit 取证（归属标记 + root 属主 + 单链接 + ExecStart 里的地址当前在接口上），写新记录后回读校验，失败则删除本轮新记录并下次重试；nlink>1 的硬链接备份只保留不删除、也不误删地址。2.5.0 起 unit 不含 ExecStop；**默认升级**会把已部署的旧 ExecStop unit 自动重写为无 ExecStop 模板（地址/记录保留，无需 FORCE）；卸载的 unit 清理只 disable/删除、不 systemctl stop（旧 unit 的 ExecStop 不会触发），地址删除只由 uninstall 在 managed unit + 受管记录一致时显式执行；同址不同 plen 视为同一地址，记录只接受单行 canonical 形式；缺 /proc/self/fd 与 /dev/fd 时 ULA 管理整体 fail-closed（只 WARN 一次）。DoH3 的 QPACK/H3 编码由单元测试向量与 QPACK 解码器交叉验证，并对 dns.alidns.com:443 完成真实往返回归。2.2.0 起 DoT/DoQ 已移除（配置/启动/API 三入口拒绝，不静默降级）。"
                             </div>
                         </div>
                     </div>
@@ -194,7 +209,7 @@ fn arch_node_listen() -> impl IntoView {
                     <code>"ebpdns-server/src/dns.rs"</code>
                     " 起 UDP 与 TCP 监听（地址取自配置 "
                     <code>"listen.udp/tcp"</code>
-                    "，默认回环 :53）: 每包做长度/QR 预检后解析 (qname, qtype)，命中走"
+                    "，出厂模板 0.0.0.0:53）: 每包做长度/QR 预检后解析 (qname, qtype)，命中走"
                     <b>"快路径"</b>
                     "直接回包（仅重拼 qid），未命中交解析引擎；UDP 处理池满时丢弃并计入 "
                     <code>"udp_dropped"</code>

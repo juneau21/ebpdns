@@ -19,7 +19,7 @@ members = [
 # 前端经 `web/build.rs` 解析本文件注入 `EBPDNS_VERSION`（页脚 / 关于页共用）。
 # 其余位置（systemd Description、Makefile PKG、README、packaging/install.sh、
 # 包内目录名）必须与本值一致，见 README「版本」一节。
-version = "2.2.6"
+version = "2.5.6"
 edition = "2021"
 rust-version = "1.99"
 license = "GPL-3.0-or-later"
@@ -72,9 +72,15 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"]
 clap = { version = "4", features = ["derive", "env"] }
 regex = "1"
 once_cell = "1"
-lru = "0.12"
+# **2.5.4（P2-01 关闭）**：`lru 0.12` 的默认 `hashbrown` feature 会把
+# `hashbrown::DefaultHashBuilder = foldhash::fast::RandomState` 作为 `LruCache`
+# 的默认 hasher；`ebpdns-rules` 的结论缓存键是**外部可控 qname**，不能用非加密
+# 快速 hasher。关闭该 feature 后 `lru::DefaultHasher = std RandomState`
+# （SipHash-1-3 + OS 随机种子），与缓存/遥测容器口径一致。
+lru = { version = "0.12", default-features = false }
 dashmap = "6"
 parking_lot = "0.12"
+libc = "0.2"
 rand = "0.8"
 hex = "0.4"
 url = "2"

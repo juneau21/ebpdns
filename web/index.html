@@ -4,9 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="color-scheme" content="dark light">
-<!-- CSP: 同源脚本(app.js / echarts.min.js) + 内联样式; WASM 需 wasm-unsafe-eval。
+<!-- CSP: 同源脚本(app.js / echarts.min.js / 两段内联引导) + 内联样式; WASM 需 wasm-unsafe-eval。
+     2.2.7（P3-12）：去掉 script-src 'unsafe-inline'，改用两段内联脚本的 sha256 白名单。
      frame-ancestors 由后端 HTTP 响应头投递(meta 不允许投递 frame-ancestors)。 -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-ohPg5F1E21Z01AP8mzn6FV1Q3KYAHunnA/D5K0uGD/k=' 'sha256-x68tKHcsvR7JPWhby+D5vRcPMmWY6kzo9k9M/N8EODk='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'">
 <title>ebpdns · Rust 版 SmartDNS 解析器控制台 (Debian 部署版)</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="stylesheet" href="/style.css">
@@ -62,7 +63,13 @@
     }).catch((e) => {
       const el = document.getElementById('boot');
       if (el) { el.remove(); }
-      document.body.innerHTML = '<pre style="color:#ff6b5e;padding:20px">WASM 初始化失败: ' + e + '</pre>';
+      // **2.2.7（P3-12）**：不得把错误对象拼进 innerHTML（XSS sink）。
+      // 用 DOM API + textContent 构造错误屏。
+      const pre = document.createElement('pre');
+      pre.style.color = '#ff6b5e';
+      pre.style.padding = '20px';
+      pre.textContent = 'WASM 初始化失败: ' + e;
+      document.body.appendChild(pre);
     });
   </script>
 </body>

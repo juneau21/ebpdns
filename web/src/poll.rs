@@ -43,6 +43,8 @@ const LOG_MAX: usize = 300;
 const HIDDEN_SLEEP_MS: u32 = 1_000;
 /// `/api/config` 兜底重试间隔（首屏失败时）。
 const CONFIG_RETRY_MS: u64 = 10_000;
+/// **2.2.7（P1-01）**：401 探测模式的退避间隔（只打 `/api/status`）。
+const AUTH_PROBE_MS: u32 = 5_000;
 
 fn hidden() -> bool {
     web_sys::window()
@@ -735,7 +737,31 @@ async fn refresh_loop(app: App) {
     // 下一 tick 的计划时刻（不是请求完成时刻）：保证 60s 内稳定 ~30 个 tick，
     // 不会因为请求耗时把 2s 拖成 4s。
     let mut next_tick = ms_now();
+    let mut last_route: Option<RouteId> = None;
     loop {
+        // **2.2.7（P1-01）**：认证失效**不退出调度器**。进入 401 探测模式：
+        // 5s 退避、只打 /api/status；token 保存后由 `act_save_token` 调 `kick()`
+        // 立即唤醒并探测。恢复成功 ⇒ 清 mode/errs、重新加载配置、恢复正常轮询。
+        if app.mode.get_untracked() == Mode::AuthFailed {
+            if hidden() {
+                let _ = sleep_or_wake(HIDDEN_SLEEP_MS).await;
+                continue;
+            }
+            let _ = sleep_or_wake(AUTH_PROBE_MS).await;
+            if hidden() {
+                continue;
+            }
+            let d = fetch_status(app).await;
+            if matches!(d, Delta::Changed | Delta::Same) {
+                app.note_set("认证已恢复 · 正在重新加载配置", NoteKind::Ok);
+                let _ = fetch_config(app).await;
+                // 重启节拍：所有按需端点立即到期。
+                sched = Scheduler::new(ms_now());
+                next_tick = ms_now();
+            }
+            continue;
+        }
+
         // 不可见：暂停取数，也不推进节拍（回前台立刻补一轮）。
         if hidden() {
             if sleep_or_wake(HIDDEN_SLEEP_MS).await != Wake::Timeout {
@@ -774,6 +800,12 @@ async fn refresh_loop(app: App) {
         }
 
         let route = rid(app.route.get_untracked());
+        // **2.2.7（P2-12）**：路由切换时清掉**非当前路由**的错误 —— 离开的页面不再
+        // 轮询，其 err 永远等不到 `err_clear`，会把顶栏横幅永久固化在旧错误上。
+        if last_route != Some(route) {
+            app.err_retain_route(app.route.get_untracked());
+            last_route = Some(route);
+        }
         let tick_at = next_tick;
         let due = sched.due(route, tick_at);
 
@@ -790,7 +822,8 @@ async fn refresh_loop(app: App) {
             publish_cadence(&sched, route);
             if auth {
                 on_auth_lost(app, "API Token 无效或缺失");
-                return;
+                // **2.2.7（P1-01）**：不 return —— 回到循环顶部进入 401 探测模式。
+                continue;
             }
         } else {
             publish_cadence(&sched, route);

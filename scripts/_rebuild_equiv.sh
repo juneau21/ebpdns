@@ -42,11 +42,21 @@ done
 
 PREV="${EBP_PREV_SRC:-}"
 if [ -z "$PREV" ]; then
-  for c in "$ROOT/packaging/prev"/*-src.tar.* \
-           "$ROOT/dist-packages/prev"/*-src.tar.* \
-           "$ROOT/../prev"/*-src.tar.* \
-           "$HOME/e228/prev"/*-src.tar.*; do
-    if [ -f "$c" ]; then PREV="$c"; break; fi
+  # **2.3.8（P3-01）**：同一目录里可能同时归档多版源码包（保留历史是自然做法）。原实现取
+  # glob 的**首项**（字典序 = 最旧），于是"多留一版"就会拿错基线（2.3.7 之前只因
+  # `packaging/prev/` 恰好只有一版才没暴露）。现在取**版本最高**的那份并打印选择结果。
+  #
+  # **2.3.9（P3-02）**：只认真正的源码包（`*-src.tar.gz` / `*-src.tar.xz`）。2.3.8 用
+  # `*-src.tar.*` 会把同目录的 `.tar.gz.md5` / `.tar.gz.sha256` 也当候选（`sort -V` 下
+  # 它们排在 `.tar.gz` 之后 = "版本最高"），实测会选中 sidecar 并让门禁假红。
+  for d in "$ROOT/packaging/prev" "$ROOT/dist-packages/prev" "$ROOT/../prev" "$HOME/e228/prev"; do
+    cand="$(ls "$d"/*-src.tar.gz "$d"/*-src.tar.xz 2>/dev/null | sort -V | tail -1)"
+    if [ -n "$cand" ] && [ -f "$cand" ]; then
+      PREV="$cand"
+      n_cand="$(ls "$d"/*-src.tar.gz "$d"/*-src.tar.xz 2>/dev/null | wc -l)"
+      echo "  [prev] 上一版源码包 = $PREV（$d 内 $n_cand 个候选，取版本最高）"
+      break
+    fi
   done
 fi
 

@@ -25,13 +25,20 @@ import tempfile
 
 MANIFEST = "_md5_package.txt"
 ALLOWED = {
-    "bin/ebpdns", "install.sh", "systemd/ebpdns.service",
+    "bin/ebpdns", "install.sh", "tools/deploy-bin.sh", "systemd/ebpdns.service",
     "etc/ebpdns/config.json", "LICENSE", "NOTICE", "BUILD_INFO.txt",
+    "PATCH-INFO.txt",
     "_md5_package.txt",
     "web/index.html", "web/app.js", "web/app_bg.wasm", "web/style.css",
     "web/echarts.min.js", "web/favicon.svg",
     # **2.2.0**：随包交付文档（`docs/*.md`）。集合大小 = 基础 12 + 文档 12
-    # + `_md5_package.txt`；清单行数 = 集合大小 - 1（不列自身）。
+    # + `_md5_package.txt` = 26；**2.3.6** 再加 PATCH-INFO.txt + `PATCH-<version>.patch` = 28；
+    # **2.5.1** 再加 `tools/deploy-bin.sh`（部署硬化）= 29。
+    # **2.4.9（P3-09 类）**：补丁名**不再硬编码**在 ALLOWED 里（2.4.8 的
+    # `PATCH-248.patch` 残留会让 2.4.9 出包自证报 stale）；main() 按 Cargo.toml 版本
+    # 派生 `PATCH-<version>.patch` 后加入 allowed，并继续对任何其它 `PATCH-*.patch`
+    # 做 stale 断言（升版漏改仍然会红）。
+    # 清单行数 = 集合大小 - 1（不列自身）。
     "docs/CACHE_POLICY_BENCH.md",
     "docs/CLIPPY.md",
     "docs/CONCURRENCY-SPEED-REVIEW.md",
@@ -203,9 +210,25 @@ def main():
         return 2
     root, stage, prod, src = sys.argv[1:5]
 
+    version = workspace_version(root)
+    if not version:
+        print("  无法从 Cargo.toml 解析 [workspace.package] version", file=sys.stderr)
+        return 1
+    # **2.3.7（P3-06）/ 2.3.9（P3-03）/ 2.4.9**：补丁名随版本派生（`2.4.9` -> `PATCH-249.patch`）；
+    # 升版只改版本号，交付链自动跟上。ALLOWED 不再硬编码旧补丁名；这里的 stale 断言
+    # 仍会把任何其它 `PATCH-*.patch`（来自 ALLOWED 或未来误改）判红。
+    patch_name = "PATCH-%s.patch" % version.replace(".", "")
+    allowed = set(ALLOWED)
+    allowed.add(patch_name)
+    stale = sorted(
+        n for n in allowed if re.fullmatch(r"PATCH-\d+\.patch", n) and n != patch_name
+    )
+    if stale:
+        print("  prod allowlist carries stale patch name(s): %s" % stale, file=sys.stderr)
+        return 1
     found = set(package_files(stage))
-    extra, missing = sorted(found - ALLOWED), sorted(ALLOWED - found)
-    print("  prod stage files=%d" % len(found))
+    extra, missing = sorted(found - allowed), sorted(allowed - found)
+    print("  prod stage files=%d (allowed=%d, patch=%s)" % (len(found), len(allowed), patch_name))
     if extra or missing:
         print("  prod allowlist FAILED extra=%s missing=%s" % (extra, missing), file=sys.stderr)
         return 1
@@ -222,10 +245,6 @@ def main():
         print("  prod stage self-check FAILED (must be %d OK / 0)" % rows, file=sys.stderr)
         return 1
 
-    version = workspace_version(root)
-    if not version:
-        print("  无法从 Cargo.toml 解析 [workspace.package] version", file=sys.stderr)
-        return 1
     want_top = "ebpdns-%s" % version
     print("  expected package top-level = %s (from Cargo.toml)" % want_top)
     for label, tar in (("prod", prod), ("src", src)):

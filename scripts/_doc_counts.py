@@ -134,10 +134,12 @@ def count_files(pkg_root):
 # ---------------------------------------------------------------------------------------------
 def measure(root, prod_pkg=None, src_pkg=None):
     q = {}
-    # prod 包白名单条目数：从 `_pack_verify.py` 的 `ALLOWED` 集合反算（不硬编码）
+    # prod 包白名单条目数：从 `_pack_verify.py` 的 `ALLOWED` 集合反算（不硬编码）。
+    # **2.4.9**：ALLOWED 不再硬编码补丁名；_pack_verify.main() 按 Cargo.toml 版本
+    # 派生 `PATCH-<version>.patch` 后加入 allowed ⇒ 真实白名单 = 字面量条目 + 1。
     pv = read(root, "scripts/_pack_verify.py")
     m = re.search(r"^ALLOWED\s*=\s*\{(.*?)^\}", pv, re.S | re.M)
-    q["ALLOWED_FILES"] = len(re.findall(r'"([^"]+)"', m.group(1))) if m else -1
+    q["ALLOWED_FILES"] = (len(re.findall(r'"([^"]+)"', m.group(1))) + 1) if m else -1
     q["PROD_PKG_FILES"] = q["ALLOWED_FILES"]
     q["_pkgs"] = {}
     tmp = tempfile.mkdtemp(prefix="doccnt-pkg-")

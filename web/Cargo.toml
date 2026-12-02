@@ -4,7 +4,7 @@ name = "ebpdns-web"
 # 见 2.1.16 修复项 12：注释写死版本号必然随发版变成"旧版本残留"）。
 # 前端**显示**的版本不读这里，而是由 build.rs 从根 Cargo.toml 注入
 # `EBPDNS_VERSION`（单一来源），页脚/关于页因此不会漂移。
-version = "2.2.6"
+version = "2.5.6"
 edition = "2021"
 rust-version = "1.99"
 license = "GPL-3.0-or-later"

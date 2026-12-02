@@ -18,7 +18,12 @@ use serde_json::{json, Map, Value};
 use crate::model::{LogsResp, Pipeline, QueryResp, Snapshot, Status};
 use crate::state::LogFilters;
 
-/// localStorage 中 API token 的键名（与原前端一致）。
+/// **2.2.7（P3-12）**：token 改存 **sessionStorage**（关闭标签页即清除）。
+///
+/// 旧实现存 `localStorage`：token 跨会话持久化，任何同源脚本/浏览器扩展都能长期读取，
+/// 且配置页把它回填进 DOM（`prop:value`）⇒ 内存/DOM 双份明文。现在：
+/// * 存储介质 = `sessionStorage`（更小的暴露窗口）；
+/// * 不再回填输入框（页面只显示"已配置 · 连通正常"状态）。
 const TOKEN_KEY: &str = "ebpdns_api_token";
 
 #[derive(Debug, Clone)]
@@ -58,7 +63,7 @@ fn decode<T: serde::de::DeserializeOwned>(path: &str, v: Value) -> Result<T, Api
         .map_err(|e| ApiError::new(format!("{path} 响应解析失败（数据不可用）: {e}"), false))
 }
 
-/// 读取 localStorage token（失败/未配置 → 空串）。
+/// 读取 sessionStorage token（失败/未配置 → 空串）。
 pub fn get_token() -> String {
     storage()
         .and_then(|s| s.get_item(TOKEN_KEY).ok())
@@ -66,7 +71,7 @@ pub fn get_token() -> String {
         .unwrap_or_default()
 }
 
-/// 写入/清除 localStorage token。
+/// 写入/清除 sessionStorage token。
 pub fn set_token(t: &str) {
     if let Some(s) = storage() {
         let _ = if t.is_empty() {
@@ -77,8 +82,9 @@ pub fn set_token(t: &str) {
     }
 }
 
+/// **2.2.7（P3-12）**：`sessionStorage` 优先；读取失败（隐私模式/被禁用）→ `None`。
 fn storage() -> Option<web_sys::Storage> {
-    web_sys::window()?.local_storage().ok().flatten()
+    web_sys::window()?.session_storage().ok().flatten()
 }
 
 /// 核心请求：method + path + 可选 JSON body + 超时（毫秒）。
@@ -321,9 +327,16 @@ pub async fn put_config(ui: &Value) -> Result<Value, ApiError> {
         .and_then(Value::as_array)
         .map(|a| a.iter().map(jsonx_s).collect())
         .unwrap_or_default();
-    for k in stripped {
-        if !ignored.contains(&k) {
-            ignored.push(k);
+    // **2.2.7（P2-11）**：后端自 2.2.1 起把"前端剥离的只读键"归类到 `readonly_keys`，
+    // 未知键则直接 400 ⇒ 旧实现把 stripped 并回 `ignored_keys` 会让**每次成功保存**
+    // 都出现"N 项未知键已忽略（请核对拼写）"的假警告。仅在**旧后端**（响应里没有
+    // `readonly_keys` 字段）才保留兼容合并。
+    let backend_has_readonly = resp.get("readonly_keys").is_some();
+    if !backend_has_readonly {
+        for k in stripped {
+            if !ignored.contains(&k) {
+                ignored.push(k);
+            }
         }
     }
     // >>> 242B BEGIN P2-10-put >>> //

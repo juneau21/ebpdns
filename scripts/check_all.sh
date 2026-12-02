@@ -45,6 +45,15 @@
 # 时不再 rc=1，而是检测旧实例（systemd active / 端口 exe=ebpdns）→ 先停后启 → rc=0；
 # 别的进程占端口仍 rc≠0。第 12 步矩阵的第 10 行（容器）补齐 `check-config`。
 #
+# **2.4.4**：第 13 步并入 `t-install-ula.sh` —— ULA 安装器矩阵（地址规范化/自愈、
+# external 不接管、EBP_ULA_FORCE、前缀卸载不碰宿主、unit/记录按产物判归属、
+# 拒绝凭记录删除任意全局 IPv6）。见 docs/PACKAGING.md §3.0。
+# **2.4.9（P2-01）**：第 13 步再并入 `t-install-ula-systemd.sh` —— **真实 systemd** 的
+# ULA 卸载语义（dummy link + 唯一临时 unit 名；验证 unit 无 ExecStop、保留路径不 stop、
+# 正常路径显式删地址、直接 stop 旧 unit 的 ExecStop 对照）。不触碰生产 unit。
+# **2.5.0（P3-07）**：真实 systemd 用例 SKIP **不再算 PASS**。2.4.9 把 `SYSD_SKIP=1` 纳入
+# 通过条件，于是无 dummy/无 systemd 的构建机上唯一的真实 systemd 回归会静默跳过、`CHECK_ALL`
+# 仍绿。现在 SKIP=NOTRUN ⇒ 本项 FAIL（交付机必须有 root+systemd+dummy；没有就显式变红）。
 # **2.1.43**：新增第 14 步 `t-pkg-modes` —— **解包后**断言无 world-writable、`*.sh`/`*.py`
 # 0755、数据 0644、目录 0755、`install.sh`/`bin/ebpdns` 0755。2.1.42 交付实测：源码包
 # 有 **154 个 0666 文件**（含 `web/build.sh`），打包链没有任何权限规范化。
@@ -64,8 +73,10 @@ case "${1:-}" in
     printf '\n配置键集 + 干净机安装矩阵（2.1.31 第 11/12 步）：\n'
     printf '  python3 scripts/_config_keys.py <root>      # 模板+default_config+运行期注入 == /api/config\n'
     printf '  bash scripts/t-install-matrix.sh            # 账号回退/无 systemd/端口/GLIBC/幂等/dry-run\n'
-    printf '\nstart 运行语义（2.1.32 第 13 步）：\n'
+    printf '\nstart 运行语义 + 安装器隔离 + ULA（第 13 步）：\n'
     printf '  bash scripts/t-install-running.sh           # 旧实例先停后启/keep/dry/foreign（临时前缀）\n'
+    printf '  bash scripts/t-install-isolation.sh         # 前缀/unit 归属/假 systemctl\n'
+    printf '  bash scripts/t-install-ula.sh               # ULA auto/external/force/prefix/uninstall（shim）\n'
     printf '\n包权限规范化（2.1.43 第 14 步）：\n'
     printf '  bash scripts/t-pkg-modes.sh                 # 解包后断言（无包产物时对树断言）\n'
     exit 0
@@ -261,21 +272,39 @@ rm -f "$IM_LOG"
 # ① 端口只从目标前缀配置取（包内模板 53/8353 不得参与判定）；② 前缀外的 ebpdns 一律拒绝
 # 停止（rc≠0 + pid/exe/端口）；③ unit 名与前缀绑定、`uninstall` 校验 unit 路径；
 # ④ `--dry-run`/前缀模式默认不执行破坏性动作；⑤ fake systemctl 日志证明真 systemd 0 次。
-step "install.sh 运行语义 + 安装器隔离（t-install-running.sh + t-install-isolation.sh）"
+step "install.sh 运行语义 + 安装器隔离 + ULA 矩阵（t-install-running + t-install-isolation + t-install-ula + 真实 systemd）"
 IR_LOG="$(mktemp)"
 bash scripts/t-install-running.sh >"$IR_LOG" 2>&1
 ir_rc=$?
 bash scripts/t-install-isolation.sh >>"$IR_LOG" 2>&1
 iso_rc=$?
+bash scripts/t-install-ula.sh >>"$IR_LOG" 2>&1
+ula_rc=$?
+# **2.4.9（P2-01）**：真实 systemd 的卸载语义（dummy link + 临时 unit；不碰生产 unit）。
+bash scripts/t-install-ula-systemd.sh >>"$IR_LOG" 2>&1
+sysd_rc=$?
 cat "$IR_LOG"
+ULA_OK=0
+if [ "$ula_rc" = "0" ] && grep -q '^T_INSTALL_ULA=PASS' "$IR_LOG"; then ULA_OK=1; fi
+ULA_SKIP=0
+if [ "$ula_rc" = "3" ] && grep -q '^T_INSTALL_ULA=SKIP' "$IR_LOG"; then ULA_SKIP=1; fi
+SYSD_OK=0
+if [ "$sysd_rc" = "0" ] && grep -q '^T_INSTALL_ULA_SYSTEMD=PASS' "$IR_LOG"; then SYSD_OK=1; fi
+SYSD_NOTRUN=0
+if [ "$sysd_rc" = "3" ] && grep -q '^T_INSTALL_ULA_SYSTEMD=SKIP' "$IR_LOG"; then SYSD_NOTRUN=1; fi
 if [ "$ir_rc" = "0" ] && grep -q '^T_INSTALL_RUNNING=PASS' "$IR_LOG" &&
-  [ "$iso_rc" = "0" ] && grep -q '^T_INSTALL_ISOLATION=PASS' "$IR_LOG"; then
-  ok "install-running+isolation"
+  [ "$iso_rc" = "0" ] && grep -q '^T_INSTALL_ISOLATION=PASS' "$IR_LOG" && [ "$ULA_OK" = "1" ] &&
+  [ "$SYSD_OK" = "1" ]; then
+  ok "install-running+isolation+ula+ula-systemd"
+elif [ "$SYSD_NOTRUN" = "1" ]; then
+  # **2.5.0（P3-07）**：SKIP = NOTRUN，硬失败（不得用"没跑"冒充绿）。
+  bad "install-running+isolation+ula+ula-systemd（真实 systemd ULA 回归 SKIP=NOTRUN）"
 elif [ "$ir_rc" = "0" ] && grep -q '^T_INSTALL_RUNNING=SKIP' "$IR_LOG" &&
-  [ "$iso_rc" = "0" ] && grep -q '^T_INSTALL_ISOLATION=SKIP' "$IR_LOG"; then
+  [ "$iso_rc" = "0" ] && grep -q '^T_INSTALL_ISOLATION=SKIP' "$IR_LOG" && [ "$ULA_SKIP" = "1" ]; then
   printf '  RESULT: SKIP（需 root + 已构建二进制；构建后本项严格执行）\n'
+  bad "install-running+isolation+ula+ula-systemd（NOTRUN）"
 else
-  bad "install-running+isolation"
+  bad "install-running+isolation+ula+ula-systemd"
 fi
 rm -f "$IR_LOG"
 
