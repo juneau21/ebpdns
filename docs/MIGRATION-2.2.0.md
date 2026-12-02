@@ -168,5 +168,79 @@ curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8353/api/cache/stat
 > **双栈语义不变（2.2.6）**：仍同时监听 `0.0.0.0:53` 与 `[::]:53`（UDP/TCP），
 > 本轮改动不触碰监听/绑定逻辑；P1-03（境外 DoH3）按指示**未修**。
 
+> **2.4.4 补充（升级到 2.4.4 前请读）**：ULA 安装器修复了 2.4.3 的三类边界 ——
+> ① `ula.addr` 记录改为内核规范文本（旧记录在下次 `EBP_ULA_FORCE=1` 安装/卸载时按规范化
+> 比较，自动自愈）；② 前缀安装 `uninstall` 不再触碰宿主地址；③ `uninstall` 只删除带归属
+> 标记的 `ebpdns-ula.service`，且拒绝仅凭 `ula.addr` 删除非安装器形态的全局 IPv6。
+> **本次 2.4.4 部署只替换 bin+unit，不重写 ULA 地址/unit**，因此现网 `ula.addr` 可能仍是
+> 2.4.3 的非规范文本 —— 功能不受影响；下次重跑安装器（`EBP_ULA_FORCE=1`）会自愈。
+>
+> **2.4.5 补充**：`ula.addr` 改为 **root:root 0600 原子写**（2.4.4 及更早是服务账号 0640，
+> 被降权进程可伪造）；卸载/自管理只信任「root 属主 + 组/其他不可写 + 非符号链接」的记录。
+> 升级到 2.4.5 后建议把现网记录规范化为 root 0600（部署脚本已做一次性规范化）；不规范化也
+> 不会误删地址：2.4.5 会 WARN 并退化为「只停 unit，由 unit 的 ExecStop 清地址」。
+>
+> **2.4.6 补充（记录目录迁移，升级前请读）**：`ula.addr` 从 `/etc/ebpdns/`（服务账号可写）
+> 移到 **`/etc/ebpdns-ula/`（root:root 0700）**，记录 **root:root 0600**。安装器（含
+> `EBP_ULA_FORCE=1` 的升级）会**自动迁移**旧记录：root 可信或 2.4.4 的 `ebpdns:ebpdns 0640`
+> 形态 ⇒ 迁移后删除旧文件（后者 WARN）；不可信记录不用于地址决策，只有 managed unit
+> 引用同一安装器形态地址时才从 unit 取证重建。**不会误删地址**。只替换 bin+unit 的部署
+> 不会创建新目录，旧记录原样保留（下次跑安装器时迁移）。
+>
+> **2.4.7 补充（迁移判据修正，2.4.4 → 2.4.7 升级必读）**：2.4.4 的 `ebpdns:ebpdns 0640` 记录
+> 判据改为「属主/属组 == 服务账号**真实** uid/gid（**允许 uid != gid**）+ 单硬链接 + 0640」，
+> 因此 Debian `useradd --system` 常见的 `989:990` 布局**会**迁移并打 WARN（2.4.6 的
+> `uid==gid` 判据在此布局下静默不迁移）。迁移顺序改为「写新记录 → 回读校验 → 才删旧记录」：
+> 校验失败时**保留旧记录**并 WARN，不静默、不提前删；不可信新记录（如 `nlink>1` 的 root
+> 硬链接备份）**只忽略、不删除**，也不据此删除地址。
+>
+> **2.4.8 补充（信任边界收口，2.4.4 → 2.4.8 升级必读）**：2.4.7 的
+> 「服务账号 uid/gid + 0640 + 单链接」判据**已删除** —— `/etc/ebpdns` 目录 owner 就是服务
+> 账号，运行中的服务进程自己能创建该形态的 `ula.addr`（零成本可伪造）。2.4.8 起：
+> ① 旧 `/etc/ebpdns/ula.addr` **只做存在性提示，不读取内容、不删除文件**，不参与迁移/删地址；
+> ② 迁移/重建只从 **root-owned managed unit** 取证（首行归属标记、root 属主、单链接、
+> 组/其他不可写；`ExecStart` 里的安装器形态地址 + `dev <iface>`；地址还须**当前在接口上**）；
+> ③ 无 managed unit ⇒ **不迁移** + WARN，提示 `EBP_ULA=auto EBP_ULA_FORCE=1` 重新生成；
+> ④ 迁移/回读失败 ⇒ 删除本轮新记录（不留半成品），旧文件保留，**下次安装/升级重试**；
+> ⑤ 卸载时地址删除须「managed unit + 受管 root-only 记录一致」，否则**保留地址** + WARN +
+> 手工 `ip -6 addr del` 指引；旧位置文件永不删除。详见 `docs/PACKAGING.md §3.0`。
+>
+> **2.4.9 补充（卸载语义/ExecStop 修复，2.4.8 → 2.4.9 升级必读）**：2.4.8 的 unit 含
+> `ExecStop=ip -6 addr del …`，而卸载在“决定保留地址”的分支仍 `systemctl stop` ⇒ 真实
+> systemd 会执行 ExecStop 把地址删掉（与“保留”声明相反；fake systemctl 测试未覆盖）。
+> 2.4.9 起：① 新生成的 unit **没有 `ExecStop`**；② 卸载的 unit 清理**永不 `systemctl stop`**
+> —— 保留路径只 `disable` + 删 unit + `daemon-reload`，正常受管路径先显式 `ip -6 addr del`；
+> ③ 已部署的旧 unit（含 ExecStop）**2.4.9 仅在被 `EBP_ULA_FORCE=1` 触发重写时才更新**；
+> ④ 缺 `/proc/self/fd`+`/dev/fd` 时 ULA 管理整体 fail-closed；⑤ 接口已有外部 ULA 时
+> `EBP_ULA_FORCE=1` **也不接管**，需手工移除或换 `EBP_ULA_IFACE`。真实 systemd 回归见
+> `scripts/t-install-ula-systemd.sh`。详见 `docs/PACKAGING.md §3.0`。
+>
+> **2.5.0 补充（默认升级重写/plen 统一/记录完整性，2.4.9 → 2.5.0 升级必读）**：2.4.9 的默认升级
+> （`fresh=0` 且无 FORCE）会直接跳过自动生成，**不会**重写旧 `ExecStop` unit（与 2.4.9 文档
+> “升级时会重写”的说法不符；237 只因部署脚本用了 `EBP_ULA_FORCE=1` 才没有 ExecStop）。
+> 2.5.0 起：① 默认升级会读取已部署 managed unit/记录，凡本安装器产物（含 2.4.3/2.4.4 无标记
+> 旧模板）**自动重写为无 ExecStop 模板**，保留地址/记录 + WARN，无需 FORCE；非本安装器 unit
+> 保留不动；② 同址不同 plen 视为同一地址（安装/auto 用内核文本更新记录/unit；卸载在
+> unit+记录一致授权下按内核文本显式删除）；③ 记录必须是单行 canonical `iface addr[/plen]`，
+> 多行/尾随垃圾按损坏态处理；④ `EBP_ULA_UNIT_NAME` 拒绝主 unit/系统 unit 名（如 `ssh.service`）；
+> ⑤ 缺 fd 的 fail-closed WARN 只打一次；⑥ 卸载保留路径的地址**只在本次开机内有效**（unit 已删，
+> 重启不恢复）。真实 systemd 回归 S0–S8 见 `scripts/t-install-ula-systemd.sh`。
 
+## 11. 2.4.3 的安装器行为变化：自动 ULA IPv6（升级前必读；**下表路径为 ≤2.4.5**）
 
+| 项 | 2.4.2 | 2.4.3 |
+|---|---|---|
+| 全新安装的 IPv6 | 只按模板 `listen.udp6/tcp6="[::]:53"` 绑定；主机没有任何**私有** v6 地址时该监听形同闲置 | 安装器在默认路由接口生成一个 **ULA**（`fd..::1/64`）、写 `/etc/ebpdns/ula.addr`（**≤2.4.5**；2.4.6 起为 `/etc/ebpdns-ula/ula.addr`）、创建并启用 `ebpdns-ula.service`（`Before=ebpdns.service`，`RemainAfterExit=yes`）⇒ **重启后地址仍在**，`[::]:53` 立刻可用 |
+| 已有外部 ULA | 不涉及 | **只复用、不接管**：接口上已有非本安装器写入的 ULA 时只打印信息，不写记录、不建 unit |
+| 升级安装 | 不涉及 | 默认**不动地址**；**2.5.0 起**还会把已部署的本安装器 unit 自动重写为无 `ExecStop` 模板（保留地址/记录；无需 FORCE）。`EBP_ULA_FORCE=1` 仍只用于“无记录/无 unit/外部地址”场景的重新生成 |
+| 关闭 / 指定 | 不涉及 | `EBP_ULA=off` 关闭；`EBP_ULA_IFACE=<iface>` 指定接口；`EBP_ULA_SYSTEMD=0` 只加运行期地址（测试 / 容器） |
+| 卸载 | 只删 bin / web / unit | 额外清理**本安装器管理的** `ebpdns-ula.service` 与 ULA 记录的地址（**≤2.4.5** 路径 `/etc/ebpdns/ula.addr`；2.4.6 起 `/etc/ebpdns-ula/ula.addr`）；unit 首行不是 `# Managed by ebpdns install.sh` 的一律不碰。**2.4.8 起**地址删除须 managed unit + 受管记录一致，否则保留地址 + WARN + 手工指引；旧位置文件永不读取/删除。**2.4.9 起** unit 无 `ExecStop`，卸载 unit 清理只 disable/删除、**不 stop**（旧 unit 的 ExecStop 不会被触发）。**2.5.0 起**同址不同 plen 视为同一地址；保留路径 WARN 明确“地址只保留到本次开机重启” |
+
+> **升级建议**：从 2.4.2 及更早升级，只需替换 `bin/ebpdns` 与 `ebpdns.service`（配置不动）；
+> 想补 ULA 就显式跑一次 `sudo EBP_ULA_FORCE=1 ./install.sh start`（接口上已有外部 ULA 时
+> 不会接管，需手工移除或 `EBP_ULA_IFACE` 指定新接口）。**2.5.0 起**默认升级会自动把已部署的
+> 旧 `ebpdns-ula.service` 重写为无 `ExecStop` 模板（不需要 FORCE）。**回滚**到旧版二进制
+> 不影响已加的 ULA（地址与 unit 独立于二进制版本）；要撤销就 `./install.sh uninstall`，或
+> 手工 `systemctl disable ebpdns-ula`（2.5.0 重写后的 unit 无 ExecStop，disable 不会删地址；
+> 未重写的 2.4.8 旧 unit 仍**不要用 `--now`/`stop`**，其 ExecStop 会删地址）+ 删除 unit +
+> `ip -6 addr del <addr>/<plen> dev <iface>`。

@@ -1,6 +1,6 @@
 # ebpdns 打包 / 安装 / 升级说明
 
-**适用范围：ebpdns 2.2.6**（版本单一来源 = 根 `Cargo.toml` 的 `[workspace.package] version`）。
+**适用范围：ebpdns 2.5.6**（版本单一来源 = 根 `Cargo.toml` 的 `[workspace.package] version`）。
 
 本文件是 `packaging/`（`install.sh` / `systemd/` / `etc/`）与 `scripts/make_packages_221r2.sh`
 的**行为契约**：产物形态、安装/升级/卸载语义、**安装器隔离判据（§3.3）**、包内清单自校验、
@@ -12,19 +12,20 @@
 
 | 形态 | 谁生成 | 内容 |
 |---|---|---|
-| 源码树 | 开发者 | `crates/` + `web/` + `packaging/` + `scripts/` |
-| prod 包（`ebpdns-2.2.6-prod.tar.gz`） | `scripts/make_packages_221r2.sh` | 白名单 **26 个文件**（含 `_md5_package.txt`；清单行数 = 文件数减一，不列自身）：`bin/ebpdns`、`web/{app_bg.wasm,app.js,index.html,style.css,echarts.min.js,favicon.svg}`、`etc/ebpdns/config.json`、`systemd/ebpdns.service`、`install.sh`、`LICENSE`、`NOTICE`、`docs/*.md`（12 个）；根目录名 `ebpdns-2.2.6/` |
-| src 包（`ebpdns-2.2.6-src.tar.gz`） | 同上 | 完整源码树（排除 `target/`、`web/target/`、`web/dist/`、`dist-packages/`），根目录名 `ebpdns-2.2.6/` |
+| 源码树 | 开发者 | `crates/` + `web/` + `packaging/` + `scripts/`（根 `install.sh` 与 `packaging/install.sh` **逐字节相同**，源码包自包含） |
+| prod 包（`ebpdns-2.5.6-prod.tar.gz`） | `scripts/make_packages_221r2.sh` | 白名单 **29 个文件**（含 `_md5_package.txt`；清单行数 = 文件数减一，不列自身）：`bin/ebpdns`、`web/{app_bg.wasm,app.js,index.html,style.css,echarts.min.js,favicon.svg}`、`etc/ebpdns/config.json`、`systemd/ebpdns.service`、`install.sh`、`LICENSE`、`NOTICE`、`PATCH-INFO.txt`、`PATCH-256.patch`、`tools/deploy-bin.sh`、`docs/*.md`（12 个）；根目录名 `ebpdns-2.5.6/` |
+| src 包（`ebpdns-2.5.6-src.tar.gz`） | 同上 | 完整源码树（排除 `target/`、`web/target/`、`web/dist/`、`dist-packages/`），根目录名 `ebpdns-2.5.6/` |
 
 prod 包的目录结构**就是** `install.sh` 的输入契约：
 
 ```text
-ebpdns-2.2.6/
+ebpdns-2.5.6/
 ├── bin/ebpdns                 # 已嵌入前端的 release 二进制
 ├── web/                       # 前端静态资源（额外留档；二进制内也已嵌入）
 ├── etc/ebpdns/config.json     # 默认配置
 ├── systemd/ebpdns.service
 ├── install.sh
+├── tools/deploy-bin.sh       # 原子部署（预检/备份/回滚；2.5.2）
 ├── LICENSE
 ├── NOTICE
 ├── docs/                      # 随包文档（12 个 .md）
@@ -35,7 +36,45 @@ ebpdns-2.2.6/
 **解包必须保留权限**：用 `tar -xzf`（Linux）或解包后 `chmod +x bin/ebpdns install.sh`（Windows）。
 安装器对包内二进制缺执行位会自愈（临时 0755 副本），但 `install.sh` 本身没有执行位时只能手工 `bash install.sh`。
 
+**补丁的自排除口径（2.5.0/P3-09；2.5.6 加严）**：`PATCH-256.patch` 记录 **2.5.5 → 2.5.6** 的差异，
+但**不包含**自身（自引用无法稳定哈希）、不包含出包后生成的 `_md5_package.txt`，也不包含
+`packaging/prev/` 的两项**构建输入**（上一版源码包 `ebpdns-<prev>-src.tar.gz`，`<prev>` = 2.5.5：
+**101,828,432 B** ≈ 97.1 MiB；`patch256_rebuild.py.xz`：由本版源码树生成）。`git apply` **只改文本文件**，不会删除
+2.5.5 的 prev 两项二进制；正确步骤是 apply → 删除 `packaging/prev/` 下两项 → 放入上述两项 →
+用 `scripts/_manifest.py` 重新生成 `_md5_package.txt`。完成这些步骤后，与
+`ebpdns-2.5.6-src.tar.gz` 的**全部差异**恰为这四项（补丁自身、清单、prev 两文件）。逐字节权威 =
+`ebpdns-2.5.6-src.tar.gz`，或 `packaging/prev/patches/patch256_rebuild.py`（离线重建，按同一
+prev/清单口径比对）。2.5.6 的 publish 门禁按此口径做“apply + 删除旧 prev + materialize prev +
+重生成清单后全树 0 差异”（见 `perf/publish256.sh`）。
+
 ---
+
+### 1b. 部署硬化（2.5.2）
+
+2.5.2 起随包提供 `tools/deploy-bin.sh`，用于**只替换运行中的二进制**（不重装配置、不碰 ULA）：
+
+```bash
+sudo ./tools/deploy-bin.sh \
+  --artifact ./bin/ebpdns \
+  --expect-version 2.5.6 \
+  --expect-sha256 "$(sha256sum ./bin/ebpdns | awk '{print $1}')" \
+  --unit ./systemd/ebpdns.service \
+  --backup-dir /root/ebpdns-backup-$(date +%Y%m%d-%H%M%S)
+```
+
+预检（任一不通过就退出，生产一个字节都不动）：源文件存在且是普通文件、非空、体积达到
+`--min-size`、可选 SHA256/MD5 逐字节匹配、`ELF64` 且 `e_machine` 与 `uname -m` 一致、
+`--version` 等于 `--expect-version`、`--help` 退出码为 0。
+
+安装前把当前 bin（以及给了 `--unit` 时的 unit）备份到 `--backup-dir`。安装时写
+**目标同目录**临时文件 → `fsync` → 校验哈希 → `rename` 原子替换；随后
+`systemctl daemon-reload`（给了 unit 时）、`systemctl restart`，并轮询 `/api/health`
+直到 HTTP 200。任一步失败 → 用备份原子恢复 bin/unit → 重新 `daemon-reload`/`restart`/
+health gate，打印 `ROLLBACK=1` 并以退出码 9 结束。
+
+`--check-only` 只做预检；`--prefix DIR --no-service` 是隔离自测模式。
+`scripts/t-deploy-bin.sh` 做故障注入回归（空文件/截断/错误架构/错误版本/校验和不符/
+安装后失败回滚），全部在临时前缀内执行，不接触生产 unit 与安装路径。
 
 ## 2. 出厂默认的已知取舍
 
@@ -107,6 +146,205 @@ sudo ./install.sh --unit-name          # 只读打印本前缀派生的 unit 名
 建用户/组（幂等 + 分级回退）→ 建目录 → 装二进制/前端 → 装/检查配置 → 属主 → `setcap` →
 装后配置复核 → systemd（可用则 unit + daemon-reload + enable + 可选 start；不可用则只装文件 + 打印命令）。
 
+### 3.0 ULA（私有 IPv6）自动配置（2.4.3 起；2.4.4 加固；2.4.5 授权边界收紧；2.4.6 记录目录隔离；2.4.8 信任边界收口；2.4.9 卸载/ExecStop 语义修复；2.5.0 默认升级重写/plen 统一）
+
+**2.5.0 修复（ADVERSARIAL-249 P2-01 / P3-01～P3-12）**：
+
+- **默认升级也校准 unit（P2-01）**：`auto_configure_ula` 在 `fresh=0` 且无 `EBP_ULA_FORCE`
+  时调用 `ula_refresh_unit_on_upgrade` —— 读取已部署 managed unit/记录；本安装器产物
+  （首行归属标记，或 2.4.3/2.4.4 旧模板签名 `ip -6 addr add`+`ip -6 addr del`、root 属主、
+  安装器形态地址当前在接口上）⇒ **自动重写为 2.5.0 模板（无 `ExecStop`）**，保留地址/记录
+  并 WARN；只 `daemon-reload`，不 stop/start/enable，**不需要 FORCE**。FORCE 仅用于
+  “无记录/无 unit/外部地址”场景的重新生成（外部地址仍不接管）。非本安装器 unit 保留不动。
+- **真实 systemd 硬门（P3-01/P3-07/P3-12）**：`t-install-ula-systemd.sh` 增加 S4（默认升级
+  重写）、S5/H2（`nlink>1` 记录）、S6/H3（`nlink>1` unit）；`check_all` 第 13 步把该用例
+  SKIP 视为 **NOTRUN=FAIL**（不再计 PASS）。测试直接 `source install.sh`（`BASH_SOURCE`
+  守卫 main，不再 `sed`），只用唯一临时 unit 名 + dummy link，trap 清理并断言无
+  `*.wants` 残留，不触碰生产 unit。
+- **plen 统一（P3-02）**：安装/auto/卸载统一按“忽略 plen 的同一地址”比较；同址不同 plen
+  不判外部。安装/auto 用内核文本更新记录/unit；卸载在 unit+记录一致授权下按内核文本显式
+  删除（不再留无主残留）。
+- **记录完整性（P3-03）**：`_ula_read_once` 从同一 fd 读完整内容；只接受单行 canonical
+  `iface addr[/plen]`；多行/尾随垃圾/CRLF 按损坏态处理（安装期重建、卸载期保留）。
+- **unit 名测试缝（P3-04）**：`EBP_ULA_UNIT_NAME` 拒绝空/路径/`..`/主服务 unit
+  （`$SERVICE`、`ebpdns.service`）以及 `/etc`、`/usr/lib`、`/lib`、`/run` 下已存在且非本
+  安装器写过的 systemd unit（如 `ssh.service`）；非法 fail-closed。
+- **WARN 一次（P3-10）**：`_ula_fd_require` 的 fail-closed 文案纳入 `ULA_FD_FAIL_WARNED`
+  （父 shell），全流程只出现一次。
+- **保留路径时效（P3-11）**：卸载保留路径 WARN 明确“地址只在本次开机内保留；unit 已删除，
+  重启后不再恢复；持久化请保留 unit / 手写 `/etc/network/interfaces` / `EBP_ULA_FORCE=1`
+  重新生成”。
+- 回归：`scripts/t-install-ula.sh`（fake systemd；P34–P50 + H0）+ 真实 systemd
+  `scripts/t-install-ula-systemd.sh`（S0–S8）；两者都由 `check_all` 第 13 项执行，且真实
+  systemd SKIP 不再算 PASS。历史断言数：2.4.4 = 78、2.4.5 = 107、2.4.6 = 136、2.4.7 = 163、
+  2.4.8 = 223、2.4.9 = 288、2.5.0 = 328（真实 systemd 2.4.9 = 22、2.5.0 = 47）。
+
+**2.4.9 修复（ADVERSARIAL-248 P2-01 / P3-01～P3-09）**：
+
+- **unit 无 `ExecStop`（P2-01）**：安装器生成的 `ebpdns-ula.service` 只有
+  `ExecStart=/bin/sh -c 'ip -6 addr add …'`；**没有 `ExecStop`**。地址删除只允许由
+  `uninstall_ula` 在「managed unit + 受管 root-only 记录一致（地址+接口、安装器形态）」时
+  显式执行 `ip -6 addr del`。卸载的 unit 清理**永不 `systemctl stop`**：保留路径
+  （无记录/`nlink>1`/外来/不可信）只 `disable` + 删 unit + `daemon-reload` + WARN；
+  已部署的含 `ExecStop` 旧 unit 走同一路径 ⇒ ExecStop 不会执行。正常受管路径先显式删地址，
+  再 disable/删除 unit。真实 systemd 回归见
+  `scripts/t-install-ula-systemd.sh`（dummy link + 唯一临时 unit 名，2.5.0 = 47 断言）。
+- **fd 能力前置（P3-01）**：`/proc/self/fd` 与 `/dev/fd` 皆无时，`_ula_fd_require` 在**任何**
+  加/删地址、写/删记录、建/删 unit 之前返回失败；`auto_configure_ula` / 迁移 / 卸载全部
+  fail-closed（只 WARN + 手工或换环境指引），不再出现“WARN 后紧接已生成并添加”。
+- **FORCE 语义（P3-02）**：接口已有**外部** ULA 时只复用；明确提示“外部地址不自动接管，
+  `EBP_ULA_FORCE=1` 也不会”，并给“手工移除 / `EBP_ULA_IFACE` 指定新接口”两条路径。
+- **记录/unit 解析与边界**：
+  - 记录路径为**目录** ⇒ 单独 WARN，提示 `rmdir`（空目录）/确认后的 `rm -rf`（P3-03）；
+  - **空/首行空**或内容非法的可信记录不再算“就绪”：安装/升级期删除并重建，卸载期保留
+    （P3-04）；
+  - 卸载 not-found 分支先做“忽略前缀长度”的比较；同址不同 plen ⇒ WARN + 保留记录 +
+    精确 `ip -6 addr del <kaddr>` 指引（P3-05）；
+  - `ls -ln` 兜底接受目录类型 `d`，只有 `ls` 时记录目录可校验（P3-06）；
+  - unit 取证只解析 `^ExecStart=`（支持 `\` 续行），`addr add` 与 `dev` 必须同命令；
+    多候选/多 ExecStart 不一致 ⇒ fail-closed（P3-07）；
+  - `uninstall --dry-run` 文案与实现一致：unit 清理要求“首行归属标记 + root 属主”，
+    `nlink>1` 的 root 备份也会 unlink（P3-08）。
+- 回归：`scripts/t-install-ula.sh`（fake systemd；覆盖 P34–P44）+ 真实 systemd
+  `scripts/t-install-ula-systemd.sh`（S1–S3，22 断言）；两者都由 `check_all` 第 13 项执行。
+  历史断言数：2.4.4 = 78、2.4.5 = 107、2.4.6 = 136、2.4.7 = 163、2.4.8 = 223、2.4.9 = 288。
+
+**2.4.8 信任边界（ADVERSARIAL-247 P2-01～P2-04 / P3-01～P3-03）**：
+
+- **旧位置记录不再被信任（P2-01/P2-04）**：`/etc/ebpdns/ula.addr` 的**内容与属主不参与任何
+  授权**（2.4.7 的"服务账号 uid/gid + 0640 + 单链接"判据已删除：`/etc/ebpdns` 目录 owner
+  就是服务账号，运行中的服务进程自己能创建该形态的文件 ⇒ 零成本可伪造）。旧文件只由
+  `_ula_legacy_hint` 做**存在性提示**，**永不读取内容、永不删除**（P2-04）。
+- **迁移/重建的唯一权威 = root-owned managed unit（P2-01）**：`$SERVICE_DIR/ebpdns-ula.service`
+  须满足「首行归属标记 + 普通文件 + root 属主 + 单链接 + 组/其他不可写」，`ExecStart` 能解析出
+  `addr add <fdXX:…:1>` 与 `dev <iface>`，且该地址**当前在接口上**；四者缺一 ⇒ 不迁移 +
+  明确 WARN（提示 `EBP_ULA=auto EBP_ULA_FORCE=1` 重新生成）。**无 managed unit ⇒ 不迁移**。
+- **失败可重试（P2-02）**：写新记录后回读校验（root:root 0600、普通文件、单链接、内容一致）；
+  失败 ⇒ **删除本轮写入的新记录**（不留半成品）、旧文件原样保留、WARN；每次安装/升级都重试。
+  可重试判据 = 新记录缺失或属"明确伪造"；`nlink>1` 等保留类**不覆盖**并给手工指引。
+- **卸载（P2-03）**：地址删除 = **managed unit + 受管 root-only 记录一致**（地址与接口都一致，
+  地址为安装器形态）。记录不可信/`nlink>1`/外来 ⇒ **保留地址** + WARN + 手工
+  `ip -6 addr del` 指引；**可证明归属的 managed unit 仍删除**（root 属主 + 归属标记；
+  `nlink>1` 的 root 备份 unit 也 unlink，不残留 unit）。无 managed unit 的运行时-only
+  安装不再自动删地址（WARN + 手工指引）。
+- **形态门（P3-02）**：迁移/接管/卸载统一要求 `fdXX:…:1`；root 手写的公网 IPv6 记录只被读出，
+  不接管、不写 unit、不删地址。
+- **WARN 一次（P3-01）**：`/proc/self/fd` / `/dev/fd` 能力在**父 shell** 探测一次
+  （`_ula_fd_probe`），`_ula_meta_fd` 用全局 `ULA_FD_META` 返回（不再经命令替换子 shell），
+  两者皆无时只打一次 WARN 并 fail-closed。
+- **删除语义（P3-03）**：不可信新记录只在**明确伪造**时删除 —— 符号链接、FIFO/套接字/设备
+  （`unlink` 安全）、非 root 属主、组/其他可写；**目录只保留并 WARN**；`nlink>1` 等只忽略、
+  不删除。
+- 回归：`scripts/t-install-ula.sh` **223 断言**（2.4.4 = 78、2.4.5 = 107、
+  2.4.6 = 136、2.4.7 = 163 的历史用例 + 2.4.8 新增：真实 uid/gid（`989:990`）root/非 root
+  矩阵、legacy 内容不参与授权、无 unit/有 unit、unit 属主/形态/地址存在性、nlink、回读失败 +
+  回滚 + 重试、无 fd 目录 WARN 次数、卸载手工指引、旧文件保留）。
+
+**2.4.7 迁移闭环（历史；ADVERSARIAL-246 P2-01 / P3-01～P3-03 / P3-07）**：
+
+> 以下是 2.4.7 当时的口径，**已被 2.4.8 取代**：旧位置记录不再被读取/信任、迁移只从
+> managed unit 取证、失败会回滚新记录。保留此段仅作历史对照。
+
+- **2.4.4 遗留记录判据**：普通文件 + **单硬链接** + `0640` + 属主/属组 == **服务账号真实
+  uid/gid**（`id -u/-g $RUN_USER` 动态获取；前缀安装/测试回退 `$PASSWD_FILE`/`$GROUP_FILE`）。
+  **允许 uid != gid**：2.4.6 用 `uid == gid` 判据，在 Debian `useradd --system` 常见布局
+  `989:990` 下被判不可信、静默不迁移（P2-01）。服务账号解析不到时退化为"非 root 属主 +
+  0640 + 单链接"，并在 WARN 中注明 `uid/gid 未知`。
+- **迁移顺序**：读旧记录 → 写新记录（原子写）→ **回读校验**（root:root 0600、普通文件、
+  单硬链接、内容一致）→ **通过后才删旧记录**。任一步失败 ⇒ WARN + **保留旧记录**、不改
+  地址（P3-02：2.4.6 先删旧记录、不回读校验）。
+- **旧路径不再是运行期来源**：`ula_managed_record_line` 只返回新位置内容；迁移受阻时返回
+  "无记录"（WARN），**不**把 `/etc/ebpdns/ula.addr` 当运行期来源。
+- **不可信新记录的删除语义**（P3-03）：`/etc/ebpdns-ula/ula.addr` 仅在**明确伪造**（符号
+  链接/非普通文件、非 root 属主、组或其他有写位）时删除；`nlink>1`（root 硬链接备份、
+  `cp -l` 快照）等"判据失败但不属伪造"的记录**只忽略、保留文件**，也**不**据此删除接口
+  地址。`uninstall` 同口径。
+- **fstat 依赖**（P3-07）：读取用 `open` 一次 + 同 fd `fstat`，实现依赖 `/proc/self/fd`
+  （Linux）或 `/dev/fd`（BSD/macOS）；两者皆无 ⇒ 明确 WARN + fail-closed（不写、不删、
+  不改地址）。依赖表见 §3.1。
+- 回归：`scripts/t-install-ula.sh` **163 断言**（2.4.4 = 78、2.4.5 = 107、2.4.6 = 136）；
+  新增 P15/P15b/P15c（真实 uid:gid、账号未知兜底、非服务账号属主负向）、P17（回读校验失败
+  保留旧记录）、P18（`nlink=2` 保留且不删地址）、P19（缺 `/proc/self/fd`）、P20（旧路径非
+  运行期来源）。
+
+**2.4.6 信任边界（对抗审查 P2-01/P2-02/P3-01～P3-07）**：
+
+- **记录位置**：`/etc/ebpdns-ula/ula.addr`（目录 **root:root 0700**，记录 **root:root
+  0600**）。前缀安装为 `$INSTALL_ROOT/etc/ebpdns-ula/`。`/etc/ebpdns` 仍是服务账号可写的
+  配置目录，但**不再是**记录目录。
+- **写**：唯一随机名 + `set -C`（O_EXCL，拒绝已存在路径/悬空符号链接）+ umask 077 +
+  显式 0600 + root:root + fsync + rename（`mv -T` 优先，不支持时退回 `mv -f`；目标目录
+  root-only ⇒ 服务账号无法预置临时名或替换目标）。
+- **读**：`open` 一次 → `fstat` **同一 fd** → 从同一 fd 读取；`lstat` 与 `fstat` 的
+  `dev:ino` 必须相等。严格判据 = 普通文件、单硬链接、`uid=0`、`gid=0`、`mode=0600`。
+- **旧记录迁移**（2.4.7 修正，见上）：`/etc/ebpdns/ula.addr` 只在升级时读一次：root 属主
+  且组/其他不可写 ⇒ 可信迁移；2.4.4 形态（**服务账号 uid/gid + 0640 + 普通文件 + 单链接**）
+  ⇒ 迁移 + WARN；其它不可信 ⇒ 不参与地址决策，仅当本安装器 managed unit 引用同一安装器
+  形态地址时从 unit 取证重建。**不误删地址**。（2.4.6 原文写作 `uid==gid`，在真实
+  `989:990` 布局下静默失效 —— ADVERSARIAL-246 P2-01。）
+- **属性工具预检**：GNU `stat -c` → BSD `stat -f` → `ls -ln`；三者皆无 ⇒ **fail-closed**
+  （跳过 ULA 记录管理、不写、不删、不改地址）并 WARN。地址/临时名生成仍依赖 `od`。
+- **归属清理**：`systemctl stop/disable/enable` 与 `*.wants` 清理全部使用派生的
+  `$ula_unit`；前缀卸载同时删 `*.wants` 残链（不留 dangling symlink）。
+- 回归：`scripts/t-install-ula.sh` **136 断言**（2.4.4 = 78、2.4.5 = 107）。
+
+
+**2.4.5 授权边界收紧（对抗审查 ULA-08～ULA-17）**：
+
+- `ula.addr` 由 root **原子写为 0600**（不再 `chown` 给服务账号）；卸载与自管理判据先校验
+  「root 属主 + 组/其他不可写 + 非符号链接」，不可信 ⇒ WARN、忽略其地址、删除伪造记录。
+- 存在本安装器管理的 unit 时，地址删除要求 unit **同时**引用同一地址与 `dev <iface>`
+  （AND）；形态兜底只在没有 managed unit 时生效（运行期-only 安装仍可清地址）。
+- unit 归属标记要求**首行精确匹配**；ULA 检测正则收紧为 `^f[cd][0-9a-f]{2}:`，安装器形态
+  首组固定 `fdXX`；记录/unit 原子写（unit 0644、记录 0600，不受 umask 影响）；
+  前缀长度 `/064` 规范化。
+- 回归：`scripts/t-install-ula.sh` **107 断言**（2.4.4 = 78；新增 P1–P9 共 29 条对抗断言）。
+
+**2.4.4 加固（对抗审查 ULA-01/02/03/04/05/06/07）**：
+
+- 地址生成即**规范形式**（`fd` + 1 字节按 `%02x`、两个 16 位组按 `%x`），记录/unit 使用
+  内核文本 ⇒ 与本机 `ip -o addr` 逐字节一致；比较用规范化展开（兼容 2.4.3 非规范旧记录，
+  并自愈写回）。
+- `uninstall` 对 unit 与 `ula.addr` **分别**判归属：只删带
+  `# Managed by ebpdns install.sh` 标记的 unit；地址只接受安装器生成形态
+  （`fd<2 hex>:<g>:<g>::1[/len]`），且存在 managed unit 时要求 unit **同时**引用同一地址
+  与 `dev <iface>`（2.4.5 起；记录还须 root:root 0600 且组/其他不可写）
+  —— 拒绝仅凭服务用户可写的记录删除任意全局 IPv6。
+- 前缀安装（`EBP_INSTALL_ROOT`）的 `uninstall` 是**纯文件模式**：不调用宿主 systemd、
+  不删除宿主地址。ULA unit 路径统一走 `$SERVICE_DIR`。
+- `auto` 不覆盖缺归属标记的 `ebpdns-ula.service`（改为运行期地址 + WARN）；
+  external 判据覆盖 `fc00::/7`；uninstall 清理 `multi-user.target.wants/` 残链。
+- 回归：`scripts/t-install-ula.sh`（并入 `check_all` 第 13 项；不碰真机网络/systemd，
+  `ip`/`systemctl`/`chown`/`getent`/`od` 全 shim，`CONF_DIR`/`SERVICE_DIR` 指到临时目录）。
+
+
+`install.sh`（源码树根与 `packaging/` 下**同一份**）在**全新安装**、有 systemd 且未设
+`EBP_INSTALL_ROOT` 时：在默认路由接口生成一个 ULA（`fd..::1/64`）→ 写
+`/etc/ebpdns-ula/ula.addr`（目录 root:root 0700、记录 root:root 0600，2.4.6 起；原子写）
+→ 创建并 `enable --now` `ebpdns-ula.service`（`Type=oneshot`、`RemainAfterExit=yes`、
+`Before=ebpdns.service`；**2.4.9 起无 `ExecStop`**）。
+模板 `listen.udp6/tcp6="[::]:53"` 已覆盖该地址，**不改配置**。
+
+| 变量 | 取值 | 语义 |
+|---|---|---|
+| `EBP_ULA` | `auto`（默认）/ `off` | `off` 完全关闭（不加地址、不建 unit） |
+| `EBP_ULA_IFACE` | `<iface>` | 指定接口（默认取默认路由接口，先 v4 再 v6） |
+| `EBP_ULA_SYSTEMD` | `0` | 只加运行期地址，不写 unit（测试 / 无 systemd 场景） |
+| `EBP_ULA_FORCE` | `1` | 非全新安装也强制执行（升级后补 ULA；**不接管**接口上已有外部 ULA） |
+
+> **测试缝**：`EBP_ULA_UNIT_NAME` 只供 `scripts/t-install-ula-systemd.sh` 在 `/run/systemd/system`
+> 下创建**唯一临时 unit**（默认 `ebpdns-ula.service`；必须以 `.service` 结尾且只含
+> `[A-Za-z0-9_.@-]`，含 `/`/`..`/空白等非法字符 ⇒ fail-closed，不回退到生产名）。
+> 生产不要设置该变量。
+
+**归属判据**：接口上已有**外部** ULA ⇒ 只复用、不接管（不写 `ula.addr`、不建 unit）；
+`EBP_ULA_FORCE=1` **也不会**接管外部地址 —— 需先手工移除或 `EBP_ULA_IFACE` 指定新接口。
+`uninstall` 只清理由本安装器管理的 unit（**首行** `# Managed by ebpdns install.sh`）与
+`ula.addr` 记录的地址（记录须位于 root:root 0700 目录、为 root:root 0600，且与 unit 的
+地址+接口一致），用户手写 unit 一律不碰；**unit 清理只 disable/删除，不 `systemctl stop`**
+（避免旧 unit 的 `ExecStop` 绕过授权删地址）。前缀安装（`EBP_INSTALL_ROOT`）跳过主机网络
+改动，其卸载同时清理前缀内 `*.wants` 残链。
+
 ### 3.1 安装前置条件与降级行为
 
 | 前置 | 缺失时的行为 |
@@ -116,6 +354,8 @@ sudo ./install.sh --unit-name          # 只读打印本前缀派生的 unit 名
 | **systemd** | 可选。`systemctl` 不存在或系统非 running/degraded/starting ⇒ 只装文件 + 打印手动启动命令，rc=0 |
 | **`ip`/`ss`/`lsof`** | 端口检查依次退化 `ss` → `lsof` → `/proc/net/*`；都没有则 WARN 跳过，不硬失败 |
 | **glibc** | 装前用临时副本执行 `--version`；失败打印加载器错误与缺失符号，rc=1。最低要求 **glibc ≥ 2.34**（§7）；不提供 musl 静态构建 |
+| **`stat`/`ls`/`od`** | 可选。ULA 记录可信性校验按 GNU `stat -c` → BSD `stat -f` → `ls -ln` 回退（2.4.9 起 `ls` 也能校验**目录**）；三者皆无 ⇒ ULA 记录管理 fail-closed（WARN、不写/不删记录、不改地址），安装/服务本身不受影响；`od` 缺失则跳过地址/临时名生成 |
+| **`/proc/self/fd`（或 `/dev/fd`）** | **2.4.9 起为 ULA 管理的硬前置**。记录读取要求对**已打开的 fd** 做 `fstat`（无 TOCTOU 窗口），实现用 `/proc/self/fd/<n>`（Linux）或 `/dev/fd/<n>`（BSD/macOS）；两者皆无 ⇒ `_ula_fd_require` 在**任何加/删地址、写/删记录、建/删 unit 之前** fail-closed（父 shell 只 WARN 一次 + 手工/换环境指引），安装与服务本身不受影响（2.4.8/P3-01 只做“读失败”，2.4.9 收口到全部动作） |
 | **端口冲突** | 来源见 §3.3：被前缀内的自家旧实例占用 ⇒ start 先停后启或 `--keep-running` WARN；被**别的进程**或**前缀外的 ebpdns** 占用 ⇒ 报 pid/exe/端口并 rc=1，在任何写操作之前中止 |
 | **解包权限** | 见 §1；安装器对二进制缺执行位自愈 |
 
@@ -265,7 +505,7 @@ bash scripts/make_packages_221r2.sh
 
 **包内清单自校验**：`_md5_package.txt` 相对包根，`md5sum -c` 全 OK（树内不再保留 md5 清单）。
 
-**prod 包完整性判据**（`scripts/_pack_verify.py` 四条硬断言；白名单 **26 个文件**，多一个或少一个都失败）：
+**prod 包完整性判据**（`scripts/_pack_verify.py` 四条硬断言；白名单 **29 个文件**，多一个或少一个都失败）：
 ① 包内文件集合 == `ALLOWED`；② `bin/ebpdns` 内嵌前端 == `web/app_bg.wasm`（`EMBEDDED==DIST`）；
 ③ 包内 `_md5_package.txt` 逐行与包内字节相符（且不列自身）；④ 两包顶层目录名 == 当前版本，包内无旧清单/字节码/构建产物。
 `_doc_counts.py --require-pkgs` 对照真实包产物断言 prod 文件数；缺包产物即红。
@@ -324,6 +564,25 @@ bash scripts/_repro_crosspath.sh     # 异路径/同路径双构建 + 路径残�
 bash scripts/make_packages_221r2.sh  # 交付链
 ```
 
+**二进制可复现口径（2.4.7/P3-04 定稿，取代此前的模糊表述）**：
+
+- **源码逐字节可复现**：同一份源码 + 同一 `BUILD_EPOCH` + 固定构建路径 ⇒ 两次全量 remap
+  构建的 `src` / `prod` 包**逐字节相同**（`DIST_IDENTICAL=1`）；离线重建（上一版源码包 +
+  随包补丁）与本树逐文件字节一致（`REBUILD_EQUIV=PASS`）。
+- **二进制不是跨版本 bit-reproducible**：`bin/ebpdns` 内含 crate 版本号
+  （`[workspace.package] version`）与 rust-embed 内嵌前端产物的元数据；**只改版本号**也会
+  改变 crate disambiguator / 符号哈希与代码布局 ⇒ `.text` 大小与字节会变。2.4.5→2.4.6 实测
+  `.text` +64 B、`cmp -l` 差异 838 万字节，与此一致。
+- **对照实验（2.4.7，`perf/exp247_p304.sh`）**：同一源码、同一 `BUILD_EPOCH`、同一固定构建
+  路径，**只把版本号 2.4.7 改成 2.4.8** 重建 ⇒ `bin` 22,026,768 → 22,026,864 B（+96 B），
+  `.text` **大小相同**（8,869,148 B）但**字节不同**（md5 `25c91e44…` → `19bdd8fc…`），
+  `.data`/`.bss` 的 VMA 整体偏移 8 B ⇒ **版本号本身就是二进制差异的充分来源**，与代码逻辑
+  无关。
+- 因此"源码逐字节一致 ⇒ 二进制逐字节一致"**不成立**，本文件不再做此声明。准确口径是：
+  **源码按字节可复现；二进制在同源码 + 同版本 + 同 `BUILD_EPOCH` + 同固定路径下
+  bit-reproducible，跨版本不保证**。任何"数据面未变"的结论只能由源码级 diff 得出
+  （2.4.6 起 `crates/` 0 文件变更），不能用二进制比较代替。
+
 **最低 glibc**：`objdump -T bin/ebpdns | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1` ⇒ `GLIBC_2.34`；
 依赖 `libgcc_s.so.1` / `libm.so.6` / `libc.so.6`。静态 musl 构建未提供（登记为后续项）。
 
@@ -349,7 +608,7 @@ OFFLINE=1 RELEASE=1 JOBS=1 bash scripts/check_all.sh   # 或 make check-all
 | 10 | 接口键集 | `_interface_keys.py` == 隔离实例逐键 |
 | 11 | 配置键集 | `_config_keys.py`：模板 + `default_config` + 运行期注入 == 实测 |
 | 12 | 安装矩阵 | `t-install-matrix.sh` 1–9；10 视容器能力 SKIP |
-| 13 | install start 语义 + **安装器隔离** | `t-install-running.sh`（旧实例先停后启 / keep / dry / foreign）**+** `t-install-isolation.sh`（§3.3 六条修法的 S1–S7；fake systemctl 证明真 systemd 0 次） |
+| 13 | install start 语义 + **安装器隔离 + ULA** | `t-install-running.sh`（旧实例先停后启 / keep / dry / foreign）**+** `t-install-isolation.sh`（§3.3 六条修法的 S1–S7；fake systemctl 证明真 systemd 0 次）**+** `t-install-ula.sh`（§3.0 的 ULA 归属/规范化/前缀隔离/卸载矩阵）**+** `t-install-ula-systemd.sh`（**真实 systemd**：dummy link + 唯一临时 unit 名，验证 unit 无 ExecStop、保留路径不 stop、正常路径显式删地址、ExecStop 对照；22 断言） |
 | 14 | 包权限规范化 | `t-pkg-modes.sh`：**解包后**无 world-writable、`*.sh`/`*.py` 0755、数据 0644、目录 0755、`install.sh`/`bin/ebpdns` 0755（修 2.1.42 的 154×0666） |
 
 > SKIP 不等于绿：缺二进制/包产物/root 时打印 SKIP；交付前必须在具备夹具的环境重跑。

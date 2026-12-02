@@ -9,6 +9,32 @@
 > **HTTP/2 多路复用**并回退 HTTP/1.1；出站 TLS 受 `tls_min_version` / `tls_ca_file` /
 > `tls_use_system_roots` 三键约束且**始终严格校验**。不做 DNSSEC 验证 / RFC 5011 / RPZ /
 > SPKI pin / hot top-K。
+>
+> **2.5.0 安全边界（在 2.4.9 之上；与配置数值无关，但部署必读）**：**默认升级**
+> （`fresh=0`、无 `EBP_ULA_FORCE`）也会把已部署的本安装器 ULA unit（含旧 `ExecStop`）重写为
+> 无 `ExecStop` 模板并 `daemon-reload`，地址/记录保留 + WARN；非本安装器 unit 保留不动。
+> 同址不同 plen 视为同一地址（安装/auto 用内核文本更新记录/unit，卸载按内核文本显式删除）；
+> 记录必须是单行 canonical `iface addr[/plen]`；`EBP_ULA_UNIT_NAME` 拒绝主 unit/系统 unit 名；
+> 缺 fd 的 fail-closed WARN 只打一次；卸载保留路径的地址**只保留到本次开机重启**。
+> 详见 `docs/PACKAGING.md §3.0`。
+>
+> **2.4.9 安全边界（与配置数值无关，但部署必读）**：ULA unit 不再含
+> `ExecStop`，地址删除只由 `uninstall` 在「managed unit + 受管记录一致」时显式执行；
+> 卸载 unit 清理只 `disable`/删除，**不 `systemctl stop`**（已部署的旧 unit 即使带
+> `ExecStop` 也不会被触发）。缺 `/proc/self/fd` 与 `/dev/fd` 时 ULA 管理整体 fail-closed
+> （不加/不删地址、不写/不删记录、不建/不删 unit）；接口已有外部 ULA 时 `EBP_ULA_FORCE=1`
+> 也不接管，需手工移除或用 `EBP_ULA_IFACE` 指定新接口；空/非法可信记录安装期重建、
+> 卸载期保留。详见 `docs/PACKAGING.md §3.0`。
+>
+> **2.4.8 安全边界（与配置数值无关，但部署必读）**：ULA 记录仍在
+> `/etc/ebpdns-ula/ula.addr`（目录 root:root 0700、记录 root:root 0600），服务账号不能写；
+> **旧 `/etc/ebpdns/ula.addr` 不再被读取/信任**（2.4.7 的"服务账号 uid/gid + 0640"判据可被
+> 运行中的服务进程零成本伪造），只做存在性提示、原文件保留。迁移/重建的唯一权威 =
+> root-owned managed unit（地址还须当前在接口上）；无 managed unit ⇒ 不迁移 + WARN（提示
+> `EBP_ULA=auto EBP_ULA_FORCE=1` 重新生成）。迁移失败会回滚本轮新记录，下次安装重试。
+> 卸载时地址删除须「managed unit + 受管记录一致」，否则保留地址并给手工指引
+> （详见 `docs/PACKAGING.md §3.0`）。P0（模板 `api.host="0.0.0.0"` + `api.token=""`）
+> 按用户要求**保留**，生产必须自行设置强 token 或把监听收窄到内网/回环。
 
 ## 一、结论（最关心的 16 项）
 

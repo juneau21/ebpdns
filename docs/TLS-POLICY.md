@@ -1,6 +1,11 @@
-# ebpdns 2.2.0：出站 TLS 策略
+# ebpdns 2.5.0：出站 TLS 策略（2.2.0 起未变）
 
 > 适用：DoH（HTTPS）与 DoH3（QUIC）两类**出站加密上游**。明文 UDP/TCP 不经过本策略。
+>
+> **2.5.0 说明**：出站 TLS 策略与 2.2.0 完全一致，本版**无**信任根/校验行为变更；2.5.0 的
+> 改动只在安装器 ULA 语义（默认升级重写旧 ExecStop unit、plen 统一、单行记录、unit 名拒绝
+> 系统 unit、fd WARN 一次、保留路径时效），见
+> `docs/PACKAGING.md §3.0`。
 
 ## 1. 三个顶层配置键
 

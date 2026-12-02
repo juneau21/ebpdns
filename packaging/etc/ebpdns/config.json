@@ -2,7 +2,8 @@
   "api": {
     "host": "0.0.0.0",
     "port": 8353,
-    "token": ""
+    "token": "",
+    "trusted_proxies": []
   },
   "listen": {
     "udp": "0.0.0.0:53",
@@ -21,7 +22,7 @@
   "neg_ttl_max": 300,
   "rfc8020_infer": true,
   "rfc8020_max_labels": 8,
-  "config_version": 3,
+  "config_version": 4,
   "udp_workers": 0,
   "single_flight": true,
   "warmup": {
@@ -50,6 +51,7 @@
   "timeout_ms": 1500,
   "nxdomain_quorum": 2,
   "negative_mixed_policy": "nodata",
+  "nat64_prefixes": ["64:ff9b::/96"],
   "circuit_fails": 3,
   "circuit_open_s": 30,
   "circuit_open_max_s": 120,

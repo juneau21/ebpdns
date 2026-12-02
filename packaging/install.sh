@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ebpdns v2.2.6 安装脚本（Rust 版；以 Python v1.9.162 为行为参照）
+# ebpdns v2.5.6 安装脚本（Rust 版；以 Python v1.9.162 为行为参照）
 # 用法：
 #   sudo ./install.sh            # 安装并 enable（不自动 start）
 #   sudo ./install.sh start      # 安装、enable 并立即 start
@@ -44,6 +44,11 @@ WEB_DST="$INSTALL_ROOT/usr/local/share/ebpdns/web"
 CONF_DIR="$INSTALL_ROOT/etc/ebpdns"
 CONF_FILE="$CONF_DIR/config.json"
 STATE_DIR="$INSTALL_ROOT/var/lib/ebpdns"
+# **2.4.6（P2-01）**：ULA 记录移出服务账号可写的 `/etc/ebpdns` —— root-only 目录
+# （0700 root:root）+ 记录 0600 root:root。前缀安装整体落在 `$INSTALL_ROOT` 内。
+ULA_DIR="$INSTALL_ROOT/etc/ebpdns-ula"
+ULA_FILE="$ULA_DIR/ula.addr"
+LEGACY_ULA_FILE="$CONF_DIR/ula.addr"
 # **2.1.38（unit 名与前缀绑定）**：SERVICE 不再是常量 —— 默认前缀（INSTALL_ROOT 为空）
 # 沿用 `ebpdns.service`；非默认前缀派生 `ebpdns-<hash8>.service`（hash = realpath(前缀) 的
 # md5 前 8 位）。理由：`systemctl stop ebpdns.service` 命中的是**系统级** unit，与
@@ -94,6 +99,66 @@ log() { printf '\033[1;32m[install]\033[0m %s\n' "$*"; }
 info() { printf '\033[1;36m[info]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[warn]\033[0m %s\n' "$*" >&2; }
 err() { printf '\033[1;31m[error]\033[0m %s\n' "$*" >&2; }
+
+# **2.2.8（P3-06）**：从 config.json 精确读取**顶层 `api` 对象**的 `host` / `token`。
+#
+# 旧实现用 `sed -n 's/.*"host".../p' | head -n1`：配置被压缩成一行、或键序变化时，
+# 会取到 upstream 的 `host`（甚至别的 `token`），P0 风险告警因此漏报/误报。
+# 这里用 awk 做**最小 JSON 词法扫描**：跟踪花括号深度与字符串（含 `\\`/`\"` 转义），
+# 只接受 `depth==1` 的 `"api"` 对象的直接字段；压缩/换行/重排/嵌套诱饵均不受影响。
+# 输出两行（host、token）；文件不可读/无 api 时输出两个空行仍返回 0（调用方按空值处理）。
+_api_bind_from_config() {
+  local f="${1:-}"
+  awk '
+    BEGIN { depth=0; api_depth=0; instr=0; esc=0; capture=0; expect_value=0
+            key=""; laststr=""; buf=""; host=""; token="" }
+    {
+      line=$0
+      for (i=1; i<=length(line); i++) {
+        c=substr(line,i,1)
+        if (instr) {
+          if (esc) { buf=buf c; esc=0; continue }
+          if (c=="\\") { esc=1; continue }
+          if (c=="\"") {
+            instr=0
+            if (capture) {
+              if (api_depth>0 && depth==api_depth && key=="host") host=buf
+              else if (api_depth>0 && depth==api_depth && key=="token") token=buf
+              capture=0; buf=""
+            } else {
+              laststr=buf; buf=""
+            }
+            continue
+          }
+          buf=buf c
+          continue
+        }
+        if (c=="\"") {
+          instr=1; buf=""
+          if (expect_value) { capture=1; expect_value=0 } else { capture=0 }
+          continue
+        }
+        if (c==":") { key=laststr; expect_value=1; continue }
+        if (c=="{") {
+          depth++
+          if (expect_value && depth==2 && key=="api") api_depth=depth
+          expect_value=0
+          continue
+        }
+        if (c=="}") {
+          if (api_depth==depth) api_depth=0
+          depth--
+          expect_value=0
+          continue
+        }
+        if (c=="," || c=="[" || c=="]") { expect_value=0; continue }
+        if (c==" " || c=="\t" || c=="\r") continue
+        expect_value=0
+      }
+    }
+    END { printf "%s\n%s\n", host, token }
+  ' "$f" 2>/dev/null || printf '\n\n'
+}
 
 # ============================================================================
 # **2.1.38**：路径/前缀/归属判定的公共件
@@ -255,6 +320,10 @@ ebpdns install.sh —— 预编译包安装 / 升级 / 卸载（2.1.38 隔离语
   EBP_INSTALL_PORTS="<dns> <api>"  **最高优先级**的端口来源（显式覆盖；只影响端口预检，
                                  不改写配置里的 listen/api —— 隔离实例请安装后编辑前缀配置）
   EBP_SYSTEMD=0|1|auto        强制"纯文件模式"/"必须用 systemd"/自动
+  EBP_ULA=auto|off             全新安装自动生成并持久化 ULA IPv6（默认 auto；前缀安装跳过）
+  EBP_ULA_IFACE=<iface>        指定 ULA 所在接口（默认取默认路由接口）
+  EBP_ULA_SYSTEMD=0            仅添加运行期 ULA，不创建 systemd unit（测试用）
+  EBP_ULA_FORCE=1              非全新安装也强制执行 ULA 生成/添加（升级后用）
 
 **2.1.38 隔离语义（两个事故的修法）**：
   · 端口**只**从 `$EBP_INSTALL_ROOT/etc/ebpdns/config.json` 取（`EBP_INSTALL_PORTS` 优先）；
@@ -540,13 +609,6 @@ chown_r_service() {
   chown -R root:root "$path" 2>/dev/null || warn "chown -R root:root $path 失败（继续安装）。"
 }
 
-# 安装单文件：先落盘，再按实际账号情况设置属主（不用 install -o/-g，避免账号不存在时失败）。
-install_file() {
-  local src="$1" dst="$2" mode="$3"
-  install -m "$mode" "$src" "$dst"
-  chown_service "$dst"
-}
-
 # **2.1.32**：同名临时文件 + rename 替换。运行中的进程持有旧 inode 时，直接覆盖会
 # 得到 ETXTBSY（Text file busy）；rename 则能安全地换上新二进制（--keep-running 必需）。
 install_binary() {
@@ -578,11 +640,11 @@ preflight_layout() {
   err ""
   err "正确做法二选一："
   err "  1) 用预编译包（推荐）："
-  err "       tar xzf ebpdns-2.2.6-prod.tar.gz && cd ebpdns-2.2.6 && sudo ./install.sh start"
+  err "       tar xzf ebpdns-2.5.6-prod.tar.gz && cd ebpdns-2.5.6 && sudo ./install.sh start"
   err "  2) 从源码树构建并打包（源码树里本来就没有 bin/ebpdns）："
   err "       make wasm && cargo build --release --bin ebpdns --features embed-frontend"
   err "       ./scripts/make_packages_221r2.sh   # 交付链：wasm → bin → 清单 → prod+src 包"
-  err "       tar xzf <生成的 prod 包> && cd ebpdns-2.2.6 && sudo ./install.sh start"
+  err "       tar xzf <生成的 prod 包> && cd ebpdns-2.5.6 && sudo ./install.sh start"
   err ""
   err "（若确实只想在源码树里装：install -m0755 target/release/ebpdns /usr/local/bin/ebpdns）"
   exit 2
@@ -1236,6 +1298,11 @@ print_uninstall_plan() {
   fi
   log "[dry-run] 将停止并禁用：$SERVICE（仅当前缀内 unit 可证明归属时）"
   log "[dry-run] 将删除：$SERVICE_PATH $BIN_DST $WEB_DST"
+  if [ -n "$INSTALL_ROOT" ]; then
+    log "[dry-run] 前缀安装：只清理前缀内带归属标记的 ebpdns-ula.service（含 *.wants 链接）与 $ULA_FILE；旧位置 $LEGACY_ULA_FILE 只提示、不读不删；不触碰宿主地址/systemd"
+  else
+    log "[dry-run] 将清理自动 ULA：ebpdns-ula.service（仅首行带归属标记且 root 属主；常规文件，nlink>1 的 root 备份也会 unlink）与 $ULA_FILE 记录的地址（须 root:root 0600 且与 unit 的地址+接口一致）；旧位置 $LEGACY_ULA_FILE 只提示、不读不删；不一致则保留地址并给手工指引；**不执行 systemctl stop**（旧 unit 的 ExecStop 会删地址）"
+  fi
   if [ "$PURGE" = "1" ]; then
     log "[dry-run] --purge：将删除 $CONF_DIR 与 $STATE_DIR（不可恢复）"
   else
@@ -1258,7 +1325,7 @@ print_uninstall_plan() {
 # * 前缀模式下继续向上回收**空**的派生父目录，直到前缀根（同样只删空目录）。
 prune_empty_app_dirs() {
   local d p
-  for d in "$(dirname "$WEB_DST")" "$CONF_DIR" "$STATE_DIR"; do
+  for d in "$(dirname "$WEB_DST")" "$CONF_DIR" "$STATE_DIR" "$ULA_DIR"; do
     [ -d "$d" ] || continue
     rmdir "$d" 2>/dev/null || continue
     [ -n "$INSTALL_ROOT" ] || continue
@@ -1269,6 +1336,1058 @@ prune_empty_app_dirs() {
     done
   done
 }
+
+# ============================================================================
+# **2.4.4（ULA）**：地址文本规范化 / 内核地址查询 / 归属判据
+# ============================================================================
+# 规范化 IPv6 地址文本：小写、每组去前导零、`::` 展开成 8 组、保留 `/前缀长度`。
+#
+# 为什么需要：内核 `ip -o addr` 总是输出**压缩**形式（组内前导零被删，如
+# `fdd7:854a:0895::1/64` -> `fdd7:854a:895::1/64`），而 2.4.3 记录的是生成时的 4 位
+# 十六进制组。字符串直接比较 ⇒ 把自己的地址误判成 external（重复安装/FORCE 不接管），
+# uninstall 的 `grep -F` 也删不掉地址。这里只做**比较**用的规范形式（展开成 8 组）。
+_ula_norm_addr() {
+  local a="${1:-}"
+  [ -n "$a" ] || {
+    printf '\n'
+    return 0
+  }
+  printf '%s\n' "$a" | awk '
+    function strip(g) { sub(/^0+/, "", g); return (g == "" ? "0" : g) }
+    function norm(s,   i, n, p, plen, L, R, nl, nr, lg, rg, out, pad, g) {
+      s = tolower(s)
+      p = index(s, "/")
+      if (p > 0) {
+        plen = substr(s, p + 1); s = substr(s, 1, p - 1)
+        sub(/^0+/, "", plen); if (plen == "") plen = "0"
+      } else plen = ""
+      g = 0
+      if (index(s, "::") > 0) {
+        p = index(s, "::")
+        L = substr(s, 1, p - 1); R = substr(s, p + 2)
+        nl = (L == "") ? 0 : split(L, lg, ":")
+        nr = (R == "") ? 0 : split(R, rg, ":")
+        if (nl + nr > 8) return s
+        pad = 8 - nl - nr
+        for (i = 1; i <= nl; i++) out[++g] = strip(lg[i])
+        for (i = 1; i <= pad; i++) out[++g] = "0"
+        for (i = 1; i <= nr; i++) out[++g] = strip(rg[i])
+      } else {
+        n = split(s, lg, ":")
+        if (n != 8) return s
+        for (i = 1; i <= 8; i++) out[++g] = strip(lg[i])
+      }
+      s = out[1]
+      for (i = 2; i <= 8; i++) s = s ":" out[i]
+      return (plen == "" ? s : s "/" plen)
+    }
+    { print norm($0) }'
+}
+
+# 内核地址里"语义等于 $2"的那一条（输出内核原始文本）；没有 ⇒ 返回 1。
+_ula_kernel_addr() {
+  local iface="$1" want="$2" norm_want a
+  [ -n "$iface" ] && [ -n "$want" ] || return 1
+  norm_want="$(_ula_norm_addr "$want")"
+  [ -n "$norm_want" ] || return 1
+  while IFS= read -r a; do
+    [ -n "$a" ] || continue
+    if [ "$(_ula_norm_addr "$a")" = "$norm_want" ]; then
+      printf '%s\n' "$a"
+      return 0
+    fi
+  done < <(ip -6 -o addr show dev "$iface" scope global 2>/dev/null |
+    awk '$4 ~ /^f[cd][0-9a-fA-F]{2}:/ {print $4}')
+  return 1
+}
+
+# **2.4.9（P3-05）**：同一接口上"地址部分相同、仅前缀长度不同"的内核条目（输出内核原始文本）。
+# 用于 uninstall 的 not-found 分支：记录/unit 写 `/64`、内核被 root 手工改成 `/48` 时，
+# 不能把地址当"不在接口上"就删记录；先按忽略 plen 的比较发现残留，WARN + 保留记录 + 手工指引。
+_ula_kernel_addr_anyplen() {
+  local iface="$1" want="$2" norm_want a bare
+  [ -n "$iface" ] && [ -n "$want" ] || return 1
+  norm_want="$(_ula_norm_addr "$want")"
+  norm_want="${norm_want%%/*}"
+  [ -n "$norm_want" ] || return 1
+  while IFS= read -r a; do
+    [ -n "$a" ] || continue
+    bare="$(_ula_norm_addr "$a")"
+    bare="${bare%%/*}"
+    if [ "$bare" = "$norm_want" ]; then
+      printf '%s\n' "$a"
+      return 0
+    fi
+  done < <(ip -6 -o addr show dev "$iface" scope global 2>/dev/null |
+    awk '$4 ~ /^f[cd][0-9a-fA-F]{2}:/ {print $4}')
+  return 1
+}
+
+# 接口上的 ULA（fd00::/8 + fc00::/8）—— 外部 ULA 判据用。
+_ula_iface_addrs() {
+  ip -6 -o addr show dev "${1:-}" scope global 2>/dev/null |
+    awk '$4 ~ /^f[cd][0-9a-fA-F]{2}:/ {print $4}'
+}
+
+# **2.4.6（P3-06）**：安装器形态判据 —— 先规范化再比较，接受内核自己的压缩形式
+# （`fd00::1/64` 与 `fd00:0:0::1/64` 等价）。生成逻辑 `fd%02x:%x:%x::1` 在 g2=g3=0 时
+# 内核就显示 `fd00::1/64`；2.4.5 的兜底正则只认未压缩写法，会漏删自己的地址。
+_ula_addr_is_installer_shape() {
+  local n=""
+  n="$(_ula_norm_addr "${1:-}")"
+  [ -n "$n" ] || return 1
+  printf '%s\n' "$n" |
+    grep -Eq '^fd[0-9a-f]{2}:[0-9a-f]{1,4}:[0-9a-f]{1,4}:0:0:0:0:1(/[0-9]{1,3})?$'
+}
+
+# **2.4.5（ULA）**：unit 归属标记。本安装器写出的 ULA unit：归属标记必须在**首行**
+# （容忍 CRLF），不能"任意行出现即认领"。
+ULA_UNIT_MARKER='# Managed by ebpdns install.sh (auto ULA); safe to remove on uninstall.'
+
+# **2.4.9（P2-01）**：ULA unit 文件名。生产默认固定 `ebpdns-ula.service`；`EBP_ULA_UNIT_NAME`
+# 只作为**隔离测试缝**（真实 systemd 用例用唯一的临时 unit 名，绝不触碰生产 unit）。
+# 名字必须显式以 `.service` 结尾且只含 systemd 合法字符 —— 拒绝 `/`、`..`、空白/控制字符，
+# 防止把 `SERVICE_DIR` 拼到目录外；非法名字 ⇒ 调用方 fail-closed（不会回退到生产名）。
+ULA_UNIT_NAME="${EBP_ULA_UNIT_NAME:-ebpdns-ula.service}"
+# **2.5.0（P3-04）**：`EBP_ULA_UNIT_NAME` 是测试缝，绝不能成为"遮蔽系统 unit"的通道。
+# 除形状（`.service`、无路径、无 `..`、合法字符）外，还必须拒绝：
+#   ① 主服务 unit（`$SERVICE` / `ebpdns.service`）；
+#   ② 任何已存在于 systemd unit 搜索路径、且**不是本安装器写过**（首行无归属标记）的 unit
+#      —— 典型 Debian 的 `ssh.service` 只在 `/usr/lib/systemd/system`，2.4.9 只查 `/etc`
+#      所以会漏；现在覆盖 /etc、/usr/lib、/lib、/run。
+# 非法 ⇒ 返回 1；调用方一律 fail-closed（不回退到生产名）。
+_ula_unit_name() {
+  local n="${ULA_UNIT_NAME:-ebpdns-ula.service}" d p
+  case "$n" in
+    *.service) ;;
+    *) return 1 ;;
+  esac
+  case "$n" in
+    '' | .* | */* | *..* | *[!A-Za-z0-9_.@-]*) return 1 ;;
+  esac
+  if [ "$n" = "ebpdns.service" ] || [ "$n" = "${SERVICE:-ebpdns.service}" ]; then
+    return 1
+  fi
+  # **2.5.0（P3-04）边界**：默认名 `ebpdns-ula.service` 允许"已存在但无归属标记"的文件 ——
+  # 2.4.3/2.4.4 旧安装器产物的首行没有 marker，若在这里一律拒绝，默认升级就无法识别/重写它
+  # （恰恰是 P2-01 要修的场景）。旧 unit 的真伪由调用方继续按"旧模板签名 + root 属主 +
+  # 安装器形态地址当前在接口上"取证；无法证明就保留不动。
+  # 只有**改名的测试缝**才拒绝"已存在且不是本安装器写过"的 systemd unit（防遮蔽 ssh 等）。
+  if [ "$n" != "ebpdns-ula.service" ]; then
+    for d in "$SERVICE_DIR" /etc/systemd/system /usr/lib/systemd/system /lib/systemd/system /run/systemd/system; do
+      [ -n "$d" ] || continue
+      p="$d/$n"
+      if [ -e "$p" ] || [ -L "$p" ]; then
+        _ula_unit_owned "$p" || return 1
+      fi
+    done
+  fi
+  printf '%s\n' "$n"
+}
+
+_ula_unit_owned() {
+  local f="${1:-}" first=""
+  if [ ! -f "$f" ]; then return 1; fi
+  first="$(head -n 1 "$f" 2>/dev/null | tr -d '\r')"
+  if [ "$first" = "$ULA_UNIT_MARKER" ]; then return 0; fi
+  return 1
+}
+
+# ============================================================================
+# **2.4.8**：ULA 记录的信任边界与原子读/写（单一来源 = 本段）
+#
+# 2.4.5/2.4.6/2.4.7 的历史问题：
+#   * P2-01（2.4.5）：记录写在 `/etc/ebpdns`（属主 = 服务账号 ebpdns，0750），临时名可预测、
+#     `mv -f` 会跟随指向目录的符号链接 ⇒ 服务账号可诱导 root 写/截断任意文件；
+#   * P2-02（2.4.5）：可信性判断是 `stat → read` 两次路径访问，父目录可写 ⇒ TOCTOU；
+#   * P2-01（2.4.7 复审）：2.4.7 把"2.4.4 遗留 0640"判据改成 `uid==989 && gid==990`，
+#     这恰好是服务账号新建文件的默认属主 ⇒ 运行中的服务进程自己就能伪造
+#     `/etc/ebpdns/ula.addr`（237 实测 `.bak` 文件即由该进程创建）⇒ 判据零成本可伪造。
+#
+# 2.4.8/2.4.9 的边界（**不再信任旧位置内容**；2.4.9 补齐卸载/ExecStop 与 fd 前置）：
+#   1. 记录**位置**仍是 `/etc/ebpdns-ula/ula.addr`（root:root 0700 目录、记录 root:root
+#      0600；前缀安装为 `$INSTALL_ROOT/etc/ebpdns-ula/`）；
+#   2. 写入：唯一随机名 + `set -C`（O_EXCL 语义）+ umask 077 + 显式 0600 + root:root +
+#      fsync + rename（`mv -T` 优先，绝不跟随目录符号链接；目标目录 root-only ⇒ 服务账号
+#      无法预置临时名/替换目标）；
+#   3. 读取：`open` 一次 → `fstat` **同一个 fd** → 从同一 fd 读内容，`lstat` 与 `fstat`
+#      的 `dev:ino` 必须相等（符号链接/换文件/换目录一律拒绝）⇒ 无 TOCTOU 窗口；
+#      该 fstat 依赖 `/proc/self/fd`（Linux）或 `/dev/fd`；**2.4.9（P3-01）起**两者皆无时
+#      `_ula_fd_require` 在**任何**加/删地址、写/删记录、建/删 unit 之前 fail-closed
+#      （父 shell 只 WARN 一次 + 手工/换环境指引），依赖表见 docs/PACKAGING.md；
+#   4. 严格判据（新位置）：普通文件、单硬链接、uid=0、gid=0、mode=0600；**2.4.9（P3-04）**
+#      还要求内容能解析成 `iface addr` —— 空/首行空/非法内容视为损坏态（安装期重建、
+#      卸载期保留）；
+#   5. **迁移/重建的唯一权威 = root-owned managed unit**（`$SERVICE_DIR/ebpdns-ula.service`）：
+#      首行归属标记 + 普通文件 + root 属主 + 单链接 + 组/其他不可写；**2.4.9（P3-07）**
+#      只解析 `^ExecStart=` 行（支持 `\` 续行），要求 `addr add <fdXX:…:1>` 与 `dev <iface>`
+#      在同一条命令、无多候选歧义，且该地址**当前确实在接口上** ⇒ 才允许写新记录。
+#      旧位置 `/etc/ebpdns/ula.addr` **只做存在性提示**（`_ula_legacy_hint`），内容/属主
+#      **不参与任何授权**；无 managed unit ⇒ 不迁移 + 明确 WARN；
+#   6. **失败可重试**（P2-02）：写新记录后必须回读校验（root:root 0600 单链接、内容一致）；
+#      失败 ⇒ 删除**本轮**写入的新记录（不留半成品）、旧文件原样保留、WARN；下一次安装/升级
+#      重新尝试。可重试判据 = 新记录缺失或属"明确伪造"；`nlink>1` 等保留类不覆盖；
+#   7. 不可信新记录只在**明确伪造**（符号链接/非普通文件、非 root 属主、组或其他可写）时
+#      删除；`nlink>1`（root 硬链接备份）、目录等只忽略、保留文件，也不据此删地址；
+#      **2.4.9（P3-03）**：目录单独 WARN 并提示 `rmdir`（`rm -f` 对目录无效）；
+#   8. 属性读取能力预检：GNU `stat -c` → BSD `stat -f` → `ls -ln` 兜底；三者皆无
+#      ⇒ fail closed：跳过 ULA 记录管理（不写、不删、不改地址），只打 WARN。**2.4.9（P3-06）**
+#      `ls` 兜底接受目录类型 `d`，目录权限可校验；
+#   9. **卸载（2.4.9/P2-01）**：地址删除 = managed unit + 受管记录一致（地址+接口），
+#      且**只由 uninstall 显式 `ip -6 addr del`**；unit 清理**永不 `systemctl stop`**
+#      （保留路径只 disable + 删 unit + daemon-reload，旧 unit 的 ExecStop 不会执行），
+#      安装器生成的 unit **不含 `ExecStop`**。记录/unit 地址与内核仅前缀长度不同
+#      （P3-05）⇒ WARN + 保留记录 + 精确手工指令，不静默删记录。
+# ============================================================================
+ULA_STAT_MODE="" # gnu | bsd | ls | none
+
+# 属性读取能力探测（只探一次；`$1` 必须是已存在的路径，默认 `$0`）。
+_ula_stat_probe() {
+  local f="${1:-$0}" out=""
+  [ -n "$ULA_STAT_MODE" ] && return 0
+  # 被探测路径可能尚未创建（例如首次安装时的记录目录）⇒ 退回脚本自身做能力探测。
+  [ -e "$f" ] || f="$0"
+  if out="$(stat -c '%u %a' -- "$f" 2>/dev/null)" && [[ "$out" =~ ^[0-9]+[[:space:]][0-7]+$ ]]; then
+    ULA_STAT_MODE=gnu
+  elif out="$(stat -f '%u %Lp' -- "$f" 2>/dev/null)" && [[ "$out" =~ ^[0-9]+[[:space:]][0-7]+$ ]]; then
+    ULA_STAT_MODE=bsd
+  elif ls -lndi -- "$f" >/dev/null 2>&1; then
+    ULA_STAT_MODE=ls
+  else
+    ULA_STAT_MODE=none
+  fi
+  [ "$ULA_STAT_MODE" != "none" ]
+}
+
+# `ls -l` 权限串 → 三位八进制；setuid/setgid/sticky 一律拒绝（不当作可信记录）。
+# **2.4.9（P3-06）**：`ls` 兜底也要能校验**目录**（`ls -l` 首字符 `d`）。2.4.8 只接受 `-`，
+# 于是"只有 ls、没有可用 stat"时 `ula_record_dir_prepare` 在记录目录上永远失败且无 WARN。
+# 类型判据由调用方（`-d`/`-f`/`-L`）负责；这里只解析权限位。
+_ula_mode_to_octal() {
+  local m="${1:-}" i d c out=""
+  [ "${#m}" -ge 10 ] || return 1
+  case "${m:0:1}" in - | d) ;; *) return 1 ;; esac
+  for i in 1 4 7; do
+    d=0
+    c="${m:$i:1}"
+    [ "$c" = "r" ] && d=$((d + 4))
+    c="${m:$((i + 1)):1}"
+    [ "$c" = "w" ] && d=$((d + 2))
+    c="${m:$((i + 2)):1}"
+    case "$c" in
+      x) d=$((d + 1)) ;;
+      s | S | t | T) return 1 ;;
+    esac
+    out="$out$d"
+  done
+  printf '%s\n' "$out"
+}
+
+# `ls -ln` 兜底：输出 "uid gid mode nlink 0:inode"（无 device ⇒ dev 固定 0）。
+# `$2=1` 时 `-L` 跟随符号链接（用于 /proc/self/fd/<n> 的 fstat 等价物）。
+_ula_meta_ls() {
+  local f="$1" follow="${2:-0}" out="" ino m nlink uid gid mode
+  if [ "$follow" = "1" ]; then
+    out="$(ls -lndiL -- "$f" 2>/dev/null)" || return 1
+  else
+    out="$(ls -lndi -- "$f" 2>/dev/null)" || return 1
+  fi
+  [ -n "$out" ] || return 1
+  # shellcheck disable=SC2086
+  set -- $out
+  ino="${1:-}" m="${2:-}" nlink="${3:-}" uid="${4:-}" gid="${5:-}"
+  mode="$(_ula_mode_to_octal "$m")" || return 1
+  case "$nlink" in '' | *[!0-9]*) return 1 ;; esac
+  case "$uid" in '' | *[!0-9]*) return 1 ;; esac
+  case "$gid" in '' | *[!0-9]*) return 1 ;; esac
+  printf '%s %s %s %s 0:%s\n' "$uid" "$gid" "$mode" "$nlink" "$ino"
+}
+
+# 路径属性（lstat：**不**跟随符号链接）。输出 "uid gid mode nlink dev:ino"。
+_ula_meta_path() {
+  local f="${1:-}" out=""
+  case "$ULA_STAT_MODE" in
+    gnu) out="$(stat -c '%u %g %a %h %d:%i' -- "$f" 2>/dev/null)" || return 1 ;;
+    bsd) out="$(stat -f '%u %g %Lp %l %d:%i' -- "$f" 2>/dev/null)" || return 1 ;;
+    ls) out="$(_ula_meta_ls "$f" 0)" || return 1 ;;
+    *) return 1 ;;
+  esac
+  [ -n "$out" ] || return 1
+  printf '%s\n' "$out"
+}
+
+# fd 属性（fstat：内核按已打开 inode 解析，与路径无关）。结果写入**全局** `ULA_FD_META`
+#（不再用命令替换：命令替换 = 子 shell，父 shell 的"只警告一次"标志会丢 —— P3-01）。
+#
+# **2.4.8（P3-01）**：`/proc/self/fd`（Linux）/`/dev/fd`（BSD/macOS）能力在**父 shell** 里
+# 探测一次（`ula_record_dir_prepare` / `ula_migrate_legacy_record` / `uninstall_ula` 入口），
+# 缺失时只 WARN 一次；读路径只查缓存结果并 fail-closed（不写、不删、不改地址）。
+# `ULA_FD_DIRS` 是**测试缝**：指向不存在的目录即可覆盖"两者皆无"分支；它只能收窄能力，
+# 不能放宽任何信任判据（`_ula_read_once` 仍要求 lstat/fstat 的 dev:ino 一致）。
+ULA_FD_WARNED=0
+# **2.5.0（P3-10）**：fail-closed 文案也只打一次。2.4.9 的 `_ula_fd_require` 在
+# `ula_record_dir_prepare`/`ula_migrate_legacy_record`/`auto_configure_ula`/`uninstall_ula`
+# 各调一次 ⇒ 缺 fd 时同一句话重复 3–4 次，与文档"只 WARN 一次"不符；标志放在父 shell。
+ULA_FD_FAIL_WARNED=0
+ULA_FD_CAP=""
+ULA_FD_DIRS="${ULA_FD_DIRS:-/proc/self/fd /dev/fd}"
+ULA_FD_META=""
+
+# 能力探测（父 shell 调用；只 WARN 一次）。
+_ula_fd_probe() {
+  local d=""
+  if [ -z "$ULA_FD_CAP" ]; then
+    ULA_FD_CAP=0
+    for d in $ULA_FD_DIRS; do
+      if [ -d "$d" ]; then
+        ULA_FD_CAP=1
+        break
+      fi
+    done
+  fi
+  if [ "$ULA_FD_CAP" != "1" ] && [ "$ULA_FD_WARNED" != "1" ]; then
+    ULA_FD_WARNED=1
+    warn "ULA：缺少 /proc/self/fd 与 /dev/fd（无法对同一 fd 做 fstat）⇒ 记录读取 fail-closed（不写、不删、不改地址）。"
+  fi
+  return 0
+}
+
+# **2.4.9（P3-01）**：fd 能力是 ULA **全部写/删/建动作**的前置条件，不再只是"读失败"。
+# 2.4.8 的 `_ula_fd_probe` 只 WARN，`auto_configure_ula` 仍在缺 fd 时加地址/写记录/建 unit，
+# 与"不写/不删/不改地址"的声明相矛盾。现在凡"可能写记录/改地址/建删 unit"的入口都在
+# **动作之前**调用本函数；缺 fd ⇒ 返回 1，调用方跳过整个 ULA 动作（fail-closed）。
+# 只读探测/纯语法函数（`_ula_norm_addr`/`_ula_parse_record`/`_ula_unit_*`）不调用它。
+_ula_fd_require() {
+  _ula_fd_probe
+  if [ "$ULA_FD_CAP" != "1" ]; then
+    if [ "$ULA_FD_FAIL_WARNED" != "1" ]; then
+      ULA_FD_FAIL_WARNED=1
+      warn "ULA：fd 能力缺失 ⇒ 本次跳过 ULA 管理（fail-closed：不加/不删地址、不写/不删记录、不建/不删 unit）。请改在具备 /proc/self/fd 或 /dev/fd 的环境重跑，或手工配置 ULA。"
+    fi
+    return 1
+  fi
+  return 0
+}
+
+# 成功时把 "uid gid mode nlink dev:ino" 写入全局 ULA_FD_META（stdout 不再使用）。
+_ula_meta_fd() {
+  local fd="${1:-}" d="" p="" out=""
+  ULA_FD_META=""
+  [ -n "$fd" ] || return 1
+  [ -n "$ULA_FD_CAP" ] || _ula_fd_probe
+  [ "$ULA_FD_CAP" = "1" ] || return 1
+  for d in $ULA_FD_DIRS; do
+    if [ -e "$d/$fd" ]; then
+      p="$d/$fd"
+      break
+    fi
+  done
+  [ -n "$p" ] || return 1
+  case "$ULA_STAT_MODE" in
+    gnu) out="$(stat -L -c '%u %g %a %h %d:%i' -- "$p" 2>/dev/null)" || return 1 ;;
+    bsd) out="$(stat -L -f '%u %g %Lp %l %d:%i' -- "$p" 2>/dev/null)" || return 1 ;;
+    ls) out="$(_ula_meta_ls "$p" 1)" || return 1 ;;
+    *) return 1 ;;
+  esac
+  [ -n "$out" ] || return 1
+  ULA_FD_META="$out"
+  return 0
+}
+
+# open 一次 + fstat 同一 fd + 从同一 fd 读**完整内容**。
+# 返回 1：缺失/打开失败/非普通文件/lstat 与 fstat 的 dev:ino 不一致（被换过/符号链接）。
+#
+# **2.5.0（P3-03）**：2.4.9 只 `read` 首行 ⇒ "首行合法 + 尾随垃圾/多行"仍算就绪，安装期不重建、
+# 卸载期按首行删地址后 `rm` 整个文件。现在整份内容一起读出；`_ula_parse_record` 拒绝换行/
+# 多余字段 ⇒ 多行/尾随垃圾一律按"可信但内容非法（损坏态）"处理（安装期重建、卸载期保留）。
+_ula_read_once() {
+  local f="${1:-}" pre="" post="" fd="" content=""
+  [ -n "$f" ] || return 1
+  [ -L "$f" ] && return 1
+  [ -f "$f" ] || return 1
+  _ula_stat_probe "$f" || return 1
+  pre="$(_ula_meta_path "$f")" || return 1
+  exec {fd}<"$f" 2>/dev/null || return 1
+  _ula_meta_fd "$fd" || {
+    exec {fd}<&- 2>/dev/null || true
+    return 1
+  }
+  post="$ULA_FD_META"
+  if [ "${pre##* }" != "${post##* }" ]; then
+    exec {fd}<&- 2>/dev/null || true
+    return 1
+  fi
+  # 从**同一个 fd** 读全部字节（不是只读首行）。
+  content="$(command cat <&"$fd" 2>/dev/null)" || content=""
+  exec {fd}<&- 2>/dev/null || true
+  printf '%s\n%s\n' "$post" "$content"
+}
+
+# 严格判据（新位置）：普通文件、单链接、root:root 0600。成功时输出记录内容。
+_ula_record_read_trusted() {
+  local f="${1:-}" out="" meta="" line="" u="" g="" m="" n="" devino=""
+  out="$(_ula_read_once "$f")" || return 1
+  meta="${out%%$'\n'*}"
+  line="${out#*$'\n'}"
+  read -r u g m n devino <<<"$meta"
+  case "$m" in [0-7][0-7][0-7]) ;; *) return 1 ;; esac
+  [ "$u" = "0" ] || return 1
+  [ "$g" = "0" ] || return 1
+  [ "$n" = "1" ] || return 1
+  [ $((8#$m)) -eq $((8#600)) ] || return 1
+  printf '%s\n' "$line"
+}
+
+# **2.4.8（P2-01/P2-04）**：旧位置 `/etc/ebpdns/ula.addr` 只做**存在性提示**。
+#
+# 2.4.4 的写入把记录放在服务账号可写的 `/etc/ebpdns`（237 实测 0750 owner=989）；运行中的
+# 服务进程本身就能创建 "989:990、0640、nlink=1" 的文件（同一进程创建过 config.json.bak.*）⇒
+# 任何基于该文件内容/属主的判据都可被它零成本伪造（ADVERSARIAL-247 P2-01）。2.4.8 起：
+#   * **不再读取其内容**（没有 `_ula_legacy_read`，没有 uid/gid 判据）；
+#   * 不参与迁移授权、不参与地址删除；
+#   * 文件原样保留（P2-04：删除会销毁唯一恢复线索），只提示运维如何重新生成/手工清理。
+_ula_legacy_hint() {
+  local f="${LEGACY_ULA_FILE:-}"
+  [ -n "$f" ] || return 1
+  if [ -e "$f" ] || [ -L "$f" ]; then
+    warn "ULA：旧位置记录 $f 存在，但 2.4.8 起**不读取、不信任其内容**（服务账号可写该目录，内容可伪造）⇒ 不用于迁移/地址删除，原文件保留。"
+    warn "     旧位置文件不会被自动接管。如需 root-only 记录/unit：接口上**没有外部 ULA** 时可用 'EBP_ULA=auto EBP_ULA_FORCE=1 ./install.sh start' 重新生成；接口已有外部 ULA 时安装器不接管（FORCE 也不会），请先手工移除该地址或用 EBP_ULA_IFACE=<其它接口> 指定新接口后重跑。"
+    warn "     确认无用后可手工删除该旧文件。"
+    return 0
+  fi
+  return 1
+}
+
+# 记录内容校验：恰好一行、两个字段（接口 + 安装器形态地址）。成功时输出规范化的一行。
+# **2.5.0（P3-03）**：显式拒绝换行/回车（多行、尾随垃圾、CRLF），只接受单行 canonical
+# `iface addr[/plen]`；多余空白/第三个字段同样拒绝。
+_ula_parse_record() {
+  local line="${1:-}" iface="" addr="" parsed=""
+  [ -n "$line" ] || return 1
+  case "$line" in *$'\n'* | *$'\r'*) return 1 ;; esac
+  case "$line" in *[[:space:]]*) ;; *) return 1 ;; esac
+  iface="${line%%[[:space:]]*}"
+  addr="${line#*[[:space:]]}"
+  addr="${addr#"${addr%%[![:space:]]*}"}"
+  [ -n "$iface" ] && [ -n "$addr" ] || return 1
+  case "$addr" in *[[:space:]]*) return 1 ;; esac
+  case "$iface" in
+    '' | *[!A-Za-z0-9_.:-]*) return 1 ;;
+  esac
+  # 记录内容只做**语法**校验（2 字段 + IPv6/前缀长度）；是否"安装器形态"由删除
+  # 地址/接管记录处单独判定 —— root 手写的公网地址记录必须能被读出并**拒绝删除**
+  # （U12），不能因为"不是安装器形态"就在读取阶段被当成垃圾删掉。
+  case "$addr" in *:*) ;; *) return 1 ;; esac
+  printf '%s\n' "$addr" | grep -Eq '^[0-9a-fA-F:]+(/[0-9]{1,3})?$' || return 1
+  # 注意：这里**保留**记录里的地址文本（内核/unit 用它做 grep -F 交叉校验）；
+  # 规范化只用于比较（`_ula_kernel_addr`/形态判据内部各自规范化）。
+  printf '%s %s\n' "$iface" "$addr"
+}
+
+# managed unit 的 ExecStart 行（仅 `^ExecStart=`；支持 `\` 续行）。每行一条逻辑命令。
+# **2.4.9（P3-07）**：2.4.8 用 `awk` 扫**全文件**第一个 `add`/`dev` —— 注释/Description 里
+# 写一行 `# see add fd00::99 dev ens18` 就能伪造取证。现在只解析 ExecStart，且要求
+# `addr add <地址>` 与 `dev <接口>` 出现在**同一条** ExecStart 命令里。
+_ula_unit_execstart_cmds() {
+  local f="${1:-}" raw="" cur="" have=0
+  [ -r "$f" ] || return 1
+  while IFS= read -r raw || [ -n "$raw" ]; do
+    raw="${raw%$'\r'}"
+    if [ "$have" = "1" ]; then
+      cur="$cur $raw"
+    else
+      case "$raw" in
+        ExecStart=*) cur="${raw#ExecStart=}"; have=1 ;;
+        *) continue ;;
+      esac
+    fi
+    case "$cur" in
+      *\\) cur="${cur%\\}"; continue ;;
+    esac
+    printf '%s\n' "$cur"
+    cur=""
+    have=0
+  done <"$f"
+  if [ "$have" = "1" ]; then printf '%s\n' "$cur"; fi
+  return 0
+}
+
+# 从 managed unit 的 ExecStart 取证 "iface addr"（仅解析；不要求地址当前存在）。
+# 失败返回 1：无 ExecStart / 无 `addr add` / 无 `dev` / 同一条命令里多个不同候选 /
+# 多条 ExecStart 给出不同候选（**多候选一律 fail-closed**，P3-07）。
+_ula_unit_addr_dev() {
+  local unit="${1:-}" cmd="" best="" cand="" i=0 add_i=-1 iface="" addr=""
+  local -a t=()
+  if [ -z "$unit" ]; then
+    unit="$SERVICE_DIR/$(_ula_unit_name)" || return 1
+  fi
+  while IFS= read -r cmd; do
+    [ -n "$cmd" ] || continue
+    t=()
+    # shellcheck disable=SC2206
+    read -r -a t <<<"$cmd"
+    [ "${#t[@]}" -gt 2 ] || continue
+    add_i=-1
+    for ((i = 0; i + 1 < ${#t[@]}; i++)); do
+      if [ "${t[i]}" = "addr" ] && [ "${t[i + 1]}" = "add" ]; then
+        [ "$add_i" -ge 0 ] && return 1 # 同一条命令里多个 addr add ⇒ 歧义
+        add_i=$((i + 2))
+      fi
+    done
+    [ "$add_i" -ge 0 ] && [ "$add_i" -lt "${#t[@]}" ] || continue
+    addr="${t[add_i]}"
+    iface=""
+    for ((i = add_i + 1; i + 1 < ${#t[@]}; i++)); do
+      if [ "${t[i]}" = "dev" ]; then
+        [ -n "$iface" ] && [ "$iface" != "${t[i + 1]}" ] && return 1 # 多个不同 dev ⇒ 歧义
+        iface="${t[i + 1]}"
+        i=$((i + 1))
+      fi
+    done
+    [ -n "$iface" ] || continue
+    case "$iface" in
+      '' | *[!A-Za-z0-9_.:-]*) return 1 ;;
+    esac
+    cand="$iface $addr"
+    if [ -n "$best" ] && [ "$best" != "$cand" ]; then return 1; fi
+    best="$cand"
+  done < <(_ula_unit_execstart_cmds "$unit")
+  [ -n "$best" ] || return 1
+  printf '%s\n' "$best"
+}
+
+# 兼容旧调用点：只取地址 / 只取接口（内部共用同一严格解析）。
+_ula_unit_addr() {
+  _ula_unit_addr_dev "${1:-}" | awk '{print $2}'
+}
+_ula_unit_iface() {
+  _ula_unit_addr_dev "${1:-}" | awk '{print $1}'
+}
+
+# **2.4.8（P2-01）**：managed unit 的信任判据 —— 它是迁移/重建的**唯一权威**。
+# unit 位于 root 属主的 systemd 目录（生产 /etc/systemd/system；前缀安装为前缀内），
+# 内容由安装器写；这里再钉死：首行归属标记 + 普通文件 + root 属主 + 单链接 + 组/其他不可写。
+_ula_unit_trusted() {
+  local f="${1:-}" meta="" u="" g="" m="" n="" devino=""
+  [ -f "$f" ] || return 1
+  _ula_unit_owned "$f" || return 1
+  _ula_stat_probe "$f" 2>/dev/null || return 1
+  meta="$(_ula_meta_path "$f")" || return 1
+  read -r u g m n devino <<<"$meta"
+  case "$m" in [0-7][0-7][0-7]) ;; *) return 1 ;; esac
+  [ "$u" = "0" ] || return 1
+  [ "$n" = "1" ] || return 1
+  [ $((8#$m & 8#22)) -eq 0 ] || return 1
+  return 0
+}
+
+# managed unit 里的 "iface addr"（仅解析；不要求地址当前存在）。失败返回 1。
+_ula_unit_record() {
+  local unit="${1:-}" rec="" ua="" ui="" parsed="" uname=""
+  if [ -n "$unit" ]; then
+    :
+  else
+    uname="$(_ula_unit_name)" || return 1
+    unit="$SERVICE_DIR/$uname"
+  fi
+  _ula_unit_trusted "$unit" || return 1
+  rec="$(_ula_unit_addr_dev "$unit")" || return 1
+  ui="${rec%% *}"
+  ua="${rec##* }"
+  [ -n "$ua" ] && [ -n "$ui" ] || return 1
+  _ula_addr_is_installer_shape "$ua" || return 1
+  parsed="$(_ula_parse_record "$ui $ua")" || return 1
+  printf '%s\n' "$parsed"
+}
+
+# 迁移取证：unit 记录 + **地址当前确实在本接口上**（P2-01：unit 内容 + 当前地址存在 +
+# 安装器形态）。三者缺一 ⇒ 不迁移（fail-closed；下一次安装/升级重试）。
+# **2.5.0（P3-02）**：存在性按"忽略 plen 的同一地址"判定；命中时返回**内核文本**
+# （例如 unit 写 `/64`、内核是 `/48` ⇒ 记录写成 `/48`），不再把自家地址判成外部/失效。
+_ula_unit_evidence() {
+  local rec="" ui="" ua="" kaddr=""
+  rec="$(_ula_unit_record)" || return 1
+  ui="${rec%% *}"
+  ua="${rec##* }"
+  command -v ip >/dev/null 2>&1 || return 1
+  kaddr="$(_ula_kernel_addr_anyplen "$ui" "$ua")" || return 1
+  [ -n "$kaddr" ] || return 1
+  printf '%s %s\n' "$ui" "$kaddr"
+}
+
+# 记录目录：root:root 0700（前缀安装为 $INSTALL_ROOT/etc/ebpdns-ula）。
+# 已存在但属主/权限不安全 ⇒ 收紧为 0700 + root:root 后复核；无法收紧 ⇒ fail closed。
+ula_record_dir_prepare() {
+  local d="${ULA_DIR:-}" out="" u="" g="" m="" n="" devino=""
+  [ -n "$d" ] || return 1
+  # **2.4.9（P3-01）**：无 fd 能力 ⇒ 在 mkdir/chmod/写记录之前终止（不改任何文件/地址）。
+  _ula_fd_require || return 1
+  _ula_stat_probe "$d" 2>/dev/null || {
+    warn "ULA：缺少 stat/ls，无法校验记录目录权限 ⇒ 跳过 ULA 记录管理（不写、不删、不改地址）。"
+    return 1
+  }
+  if [ -L "$d" ]; then
+    warn "ULA：$d 是符号链接，拒绝使用。"
+    return 1
+  fi
+  if [ ! -e "$d" ]; then
+    (umask 077; mkdir -p -- "$d" 2>/dev/null) || {
+      warn "ULA：无法创建 root-only 记录目录 $d。"
+      return 1
+    }
+  fi
+  [ -d "$d" ] || {
+    warn "ULA：$d 不是目录，拒绝使用。"
+    return 1
+  }
+  chmod 0700 "$d" 2>/dev/null || true
+  chown 0:0 "$d" 2>/dev/null || true
+  out="$(_ula_meta_path "$d")" || return 1
+  read -r u g m n devino <<<"$out"
+  case "$m" in [0-7][0-7][0-7]) ;; *) return 1 ;; esac
+  if [ "$u" != "0" ] || [ $((8#$m & 8#77)) -ne 0 ]; then
+    warn "ULA：记录目录 $d 不安全（uid=$u mode=$m；要求 root:root 0700）⇒ 跳过 ULA 记录管理。"
+    return 1
+  fi
+  return 0
+}
+
+# 原子写（记录 0600 root:root；unit 0644）。唯一随机名 + O_EXCL（noclobber）+ fsync +
+# rename；`mv -T` 优先（不跟随目录符号链接），不支持时退回 `mv -f`。
+ula_atomic_write() {
+  local f="${1:-}" mode="${2:-}" body="${3:-}" dir="" tmp="" rnd="" n=0
+  [ -n "$f" ] || return 1
+  case "$mode" in 600 | 640 | 644) ;; *) return 1 ;; esac
+  dir="$(dirname -- "$f")"
+  [ -d "$dir" ] || return 1
+  while [ "$n" -lt 32 ]; do
+    rnd="$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+    [ "${#rnd}" = "16" ] || {
+      warn "ULA：无法生成随机临时名（od /dev/urandom）。"
+      return 1
+    }
+    tmp="$dir/.ula.$rnd"
+    if (set -C; umask 077; printf '%s\n' "$body" >"$tmp") 2>/dev/null; then
+      break
+    fi
+    tmp=""
+    n=$((n + 1))
+  done
+  [ -n "$tmp" ] || {
+    warn "ULA：无法创建唯一临时文件（$dir）。"
+    return 1
+  }
+  if [ ! -f "$tmp" ] || [ -L "$tmp" ]; then
+    rm -f -- "$tmp" 2>/dev/null || true
+    return 1
+  fi
+  chmod "$mode" "$tmp" 2>/dev/null || true
+  if [ "$mode" = "600" ]; then
+    chown 0:0 "$tmp" 2>/dev/null || true
+  fi
+  # fsync（尽力而为；GNU coreutils 支持 sync FILE / sync -f DIR）。
+  sync -- "$tmp" 2>/dev/null || sync 2>/dev/null || true
+  if [ -d "$f" ] && [ ! -L "$f" ]; then
+    warn "ULA：目标 $f 是目录，拒绝覆盖。"
+    rm -f -- "$tmp" 2>/dev/null || true
+    return 1
+  fi
+  [ -L "$f" ] && rm -f -- "$f" 2>/dev/null
+  if mv -T -- "$tmp" "$f" 2>/dev/null; then
+    :
+  elif mv -f -- "$tmp" "$f" 2>/dev/null; then
+    :
+  else
+    rm -f -- "$tmp" 2>/dev/null || true
+    return 1
+  fi
+  sync -f -- "$dir" 2>/dev/null || true
+  return 0
+}
+
+ula_record_write() {
+  ula_atomic_write "${ULA_FILE:-}" 600 "${1:-}"
+}
+
+# **2.4.5（ULA-13）/2.4.6**：unit 原子写（显式 0644，不受调用者 umask 影响）。
+_ula_write_unit() {
+  ula_atomic_write "${1:-}" 644 "${2:-}"
+}
+
+# **2.4.9（P2-01）**：ULA unit 的唯一模板。**没有 `ExecStop=`** —— 地址删除只允许由
+# `uninstall_ula` 在"managed unit + 受管记录一致"的显式授权路径执行 `ip -6 addr del`；
+# 2.4.8 的 `ExecStop=ip -6 addr del` 会在 `systemctl stop` 时绕过 AND 判据删地址（P2-01）。
+# `Type=oneshot + RemainAfterExit=yes` 保持"启动即加地址、不需要常驻进程"的语义；
+# 没有 ExecStop 时 stop/disable 只清状态，不碰地址。
+_ula_unit_body() {
+  local addr="${1:-}" iface="${2:-}" ipbin="${3:-}"
+  cat <<EOF
+$ULA_UNIT_MARKER
+[Unit]
+Description=ebpdns ULA IPv6 address
+After=network.target
+Before=ebpdns.service
+Wants=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c '$ipbin -6 addr add $addr dev $iface 2>/dev/null || true'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+# **2.4.8（P3-03）**：不可信记录里"明确伪造、可安全删除"的那一类 —— 符号链接、非普通文件
+# （FIFO/套接字/设备；**目录除外**，只保留并 WARN）、非 root 属主、组或其他有写位。其余
+# 不可信（如 root:root 0600 但 `nlink>1` 的硬链接备份、被 root 手工 `chmod 0640` 的记录）
+# **只忽略、不删除**：删除会销毁唯一的恢复线索。
+_ula_record_disposable() {
+  local f="${1:-}" meta="" u="" g="" m="" n="" devino=""
+  [ -e "$f" ] || [ -L "$f" ] || return 1
+  [ -L "$f" ] && return 0
+  [ -d "$f" ] && return 1
+  [ -f "$f" ] || return 0
+  _ula_stat_probe "$f" 2>/dev/null || return 1
+  meta="$(_ula_meta_path "$f")" || return 1
+  read -r u g m n devino <<<"$meta"
+  case "$m" in [0-7][0-7][0-7]) ;; *) return 0 ;; esac
+  [ "$u" = "0" ] || return 0
+  [ $((8#$m & 8#22)) -ne 0 ] && return 0
+  return 1
+}
+
+# 新位置不可信记录的**唯一**处置点（删/留只在这里决定，调用点不各写一套）。
+# 返回 0 = 可以继续写入/重建（缺失或已删除）；1 = 已保留，**不得覆盖**
+#（P2-02 可重试判据：只有"缺失/明确伪造"才可自动重试；nlink>1 等保留类只 WARN + 手工指引）。
+_ula_record_clear_untrusted() {
+  local f="${ULA_FILE:-}"
+  [ -n "$f" ] || return 1
+  [ -e "$f" ] || [ -L "$f" ] || return 0
+  if _ula_record_disposable "$f"; then
+    warn "ULA：$f 不可信且属明确伪造（非 root 属主/组或其他可写/符号链接或非普通文件）⇒ 删除并重新尝试。"
+    rm -f -- "$f" 2>/dev/null || true
+    return 0
+  fi
+  if [ -d "$f" ] && [ ! -L "$f" ]; then
+    # **2.4.9（P3-03）**：2.4.8 把目录归入"保留"却提示 `rm -f` —— 对目录无效，运维按提示
+    # 操作会一直失败。目录不是记录文件，不能承载内容；单独 WARN 并给出正确命令。
+    warn "ULA：$f 是**目录**（不是记录文件）⇒ 保留目录、不覆盖；本轮不迁移/不重建。"
+    warn "     确认无用后可手工 'rmdir $f'（仅空目录）或 'rm -rf $f'（确认目录内无有用内容）后重跑安装。"
+    return 1
+  fi
+  warn "ULA：$f 不可信但需保留（nlink>1 的硬链接备份或 root 手工改过权限等）⇒ 保留文件、不覆盖；本轮不迁移/不重建。"
+  warn "     可重试判据：仅当该路径缺失或属明确伪造时安装器才会自动重试。确认无用后可手工 'rm -f $f' 再重跑安装。"
+  return 1
+}
+
+# **2.4.9（P3-04）**：记录"就绪" = 严格可信**且**能解析成 `iface addr`。2.4.8 只看
+# `_ula_record_read_trusted` 的 rc（空/首行为空也算成功）⇒ 升级不重建、卸载丢记录。
+# 这里把"可信但内容为空/非法"统一视为**损坏态**：安装期删除并重建，卸载期保留 + WARN。
+_ula_record_ready() {
+  local line=""
+  line="$(_ula_record_read_trusted "${ULA_FILE:-}")" || return 1
+  _ula_parse_record "$line"
+}
+
+# **2.4.8（P2-01/P2-02）**：迁移/重建的**唯一**实现 —— 唯一权威 = root-owned managed unit。
+# 旧位置 `/etc/ebpdns/ula.addr` 只由 `_ula_legacy_hint` 提示，**从不读取内容**。
+# 顺序：unit 取证（内容 + 当前地址存在 + 安装器形态）→ 写新记录（原子写）→ 回读校验
+# （root:root 0600 普通文件、单链接、内容一致）；任一步失败 ⇒ **删除本轮新记录（不留半成品）**、
+# 旧文件原样保留、WARN；返回 1 ⇒ 下一次安装/升级会重试。
+# 所有输出走 stderr（`ula_managed_record_line` 的 stdout 只用于返回记录行）。
+_ula_migrate_from_unit() {
+  local rec="" unit="" uname="" line=""
+  uname="$(_ula_unit_name)" || {
+    warn "ULA：unit 名非法（EBP_ULA_UNIT_NAME）⇒ 不迁移。"
+    return 1
+  }
+  unit="$SERVICE_DIR/$uname"
+  if _ula_record_ready >/dev/null 2>&1; then
+    return 0
+  fi
+  # 可信但内容为空/非法：本安装器产物的损坏态（root-only 目录）⇒ 删除后从 unit 重建。
+  if line="$(_ula_record_read_trusted "$ULA_FILE")"; then
+    warn "ULA：$ULA_FILE 内容为空或非法（应为 '接口 地址'）⇒ 视为损坏态，删除并重建。"
+    rm -f -- "$ULA_FILE" 2>/dev/null || true
+  fi
+  rec="$(_ula_unit_evidence)" || {
+    if [ -f "$unit" ] && _ula_unit_owned "$unit"; then
+      if ! _ula_unit_trusted "$unit"; then
+        warn "ULA：$unit 带归属标记但不可信（要求 root 属主、单链接、组/其他不可写）⇒ 不迁移。"
+      else
+        warn "ULA：managed unit 无法作为迁移证据（需要 ExecStart 里的安装器形态地址 fdXX:…:1，且该地址当前在接口上）⇒ 不迁移。"
+        warn "     接口已有外部 ULA 时安装器**不接管**（EBP_ULA_FORCE=1 也不会接管）；请先手工移除外部地址，或用 EBP_ULA_IFACE=<其它接口> 后重跑。"
+        warn "     仅当接口上没有外部 ULA、且该地址确由本机管理时，才可用 'EBP_ULA=auto EBP_ULA_FORCE=1 ./install.sh start' 重新生成。"
+      fi
+    fi
+    return 1
+  }
+  if ! ula_record_dir_prepare; then
+    warn "ULA：记录目录不可用 ⇒ 不迁移（旧文件保留）：$rec"
+    return 1
+  fi
+  if ! ula_record_write "$rec"; then
+    warn "ULA：写入 $ULA_FILE 失败 ⇒ 不迁移（旧文件保留）：$rec"
+    return 1
+  fi
+  if [ "$(_ula_record_read_trusted "$ULA_FILE")" != "$rec" ]; then
+    rm -f -- "$ULA_FILE" 2>/dev/null || true
+    warn "ULA：迁移后回读校验失败（要求 root:root 0600 普通文件、单链接）⇒ 已删除本轮新记录、不改地址：$rec"
+    warn "     下一次安装/升级会自动重试；若文件系统持续拒绝 chown，请检查挂载选项（NFS root-squash/FUSE）。"
+    return 1
+  fi
+  warn "ULA：已从 managed unit 取证并迁移为 $ULA_FILE（root:root 0600）：$rec"
+  return 0
+}
+
+# 安装期入口（每次安装/升级都调用 = P2-02 的重试点）。
+# 返回 0 = 记录就绪；1 = 未就绪（WARN 已打；安装继续）。
+ula_migrate_legacy_record() {
+  local line="" parsed=""
+  # **2.4.9（P3-01）**：无 fd ⇒ 在读/删记录、写记录、加地址之前 fail-closed。
+  _ula_fd_require || return 1
+  if parsed="$(_ula_record_ready)"; then
+    _ula_legacy_hint || true
+    return 0
+  fi
+  _ula_legacy_hint || true
+  if [ -e "$ULA_FILE" ] || [ -L "$ULA_FILE" ]; then
+    if line="$(_ula_record_read_trusted "$ULA_FILE")"; then
+      # 可信但内容为空/非法 ⇒ 损坏态；删除后从 unit 重建（P3-04）。
+      warn "ULA：$ULA_FILE 内容为空或非法（应为 '接口 地址'）⇒ 视为损坏态，删除并重建。"
+      rm -f -- "$ULA_FILE" 2>/dev/null || true
+    else
+      _ula_record_clear_untrusted || return 1
+    fi
+  fi
+  _ula_migrate_from_unit
+}
+
+# 读取"本安装器可管理"的记录。**2.4.8**：新位置是唯一运行期来源；旧位置只提示、不读取；
+# 迁移/重建只从 managed unit 取证。输出 "iface addr"；返回 1 表示无可用记录。
+ula_managed_record_line() {
+  local line="" parsed="" retry=1
+  # **2.4.9（P3-01）**：无 fd ⇒ 在读/删记录、写记录之前 fail-closed（调用方不加地址）。
+  _ula_fd_require || return 1
+  # 1) 新位置（唯一运行期来源，严格判据）
+  if [ -e "$ULA_FILE" ] || [ -L "$ULA_FILE" ]; then
+    if line="$(_ula_record_read_trusted "$ULA_FILE")"; then
+      if parsed="$(_ula_parse_record "$line")"; then
+        printf '%s\n' "$parsed"
+        return 0
+      fi
+      # 判据通过但内容非法 = 本安装器产物的损坏态（root-only 目录，可由安装器重建）⇒ 删。
+      warn "ULA：$ULA_FILE 内容为空或非法（应为 '接口 地址'）⇒ 忽略并删除该记录（安装器会重建）。"
+      rm -f -- "$ULA_FILE" 2>/dev/null || true
+    else
+      # 不可信：明确伪造 ⇒ 删除后可重试；保留类（nlink>1 等）⇒ WARN 且**本轮不覆盖**。
+      if ! _ula_record_clear_untrusted; then retry=0; fi
+    fi
+  fi
+  # 2) 旧位置：只提示（内容不参与授权，原文件保留）。
+  _ula_legacy_hint || true
+  # 3) 唯一迁移权威：root-owned managed unit（内容 + 当前地址存在 + 安装器形态）。
+  #    保留类记录（retry=0）不得被覆盖（P2-02 可重试判据）。
+  if [ "$retry" = "1" ] && _ula_migrate_from_unit; then
+    line="$(_ula_record_read_trusted "$ULA_FILE")" || line=""
+    if [ -n "$line" ] && parsed="$(_ula_parse_record "$line")"; then
+      printf '%s\n' "$parsed"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# **2.4.6（P3-04）**：删除所有 `*.wants/<unit>` 链接（`$ula_unit` 派生，不再硬编码）。
+_unit_remove_wants() {
+  local name="${1:-}" d=""
+  [ -n "$name" ] || return 0
+  for d in "$SERVICE_DIR"/*.wants; do
+    [ -d "$d" ] || continue
+    rm -f -- "$d/$name" 2>/dev/null || true
+  done
+  return 0
+}
+
+# **2.4.8（P2-03/P2-04）**：卸载时的 ULA 清理边界。
+#
+#   地址删除 = **managed unit + 受管 root-only 记录 一致**（unit：首行归属标记 + root 属主 +
+#   单链接 + 组/其他不可写；记录：root:root 0600 普通文件单链接；两者地址 + 接口一致，
+#   且地址为安装器形态 fdXX:…:1）。缺任一条 ⇒ **不删地址**，WARN + 手工 `ip -6 addr del` 指引。
+#   记录判据失败但不属明确伪造（如 nlink>1）⇒ 保留记录文件；明确伪造 ⇒ 删除文件。
+#   旧位置 `/etc/ebpdns/ula.addr` **永不读取、永不删除**（P2-04），只在存在时 WARN。
+#   unit 只要**可证明归属**（归属标记 + root 属主 + 常规文件）就删（即使地址没删，也避免
+#   下次启动把它再加回来；nlink>1 的 root 备份 unit 也 unlink，备份 inode 仍在）。
+#   前缀安装仍是纯文件模式：只清前缀内 unit/记录，不触碰宿主地址与 systemd。
+uninstall_ula() {
+  local ula_file="$ULA_FILE" legacy_file="$LEGACY_ULA_FILE" iface="" rec="" unit="" unit_owned=0 unit_ok=0
+  local unit_removable=0 rec_state="none" rec_remove=0 ula_unit="" line="" parsed="" ui="" ua="" kaddr=""
+  local umeta="" uu="" ug="" um="" un="" udi="" anyplen="" addr_kept=0 uname=""
+  # **2.4.9（P3-01）**：没有 fd 能力就无法安全读记录 ⇒ 整个 ULA 清理 fail-closed：
+  # 不删地址、不删记录、不删 unit（uninstall 其余部分照常）。
+  _ula_fd_require || return 0
+  uname="$(_ula_unit_name)" || {
+    warn "ULA：unit 名非法（EBP_ULA_UNIT_NAME）⇒ 跳过 ULA 清理（fail-closed）。"
+    return 0
+  }
+  unit="$SERVICE_DIR/$uname"
+  ula_unit="$uname"
+  # 1) 新位置记录：唯一可参与地址删除决策的凭据（严格判据 + 安装器形态）
+  if [ -e "$ula_file" ] || [ -L "$ula_file" ]; then
+    if line="$(_ula_record_read_trusted "$ula_file")"; then
+      if ! parsed="$(_ula_parse_record "$line")"; then
+        # **2.4.9（P3-04）**：可信但内容为空/非法 = 损坏态；uninstall 没有重建来源，
+        # 删除会丢掉唯一线索 ⇒ **保留记录** + WARN，且不据此删地址。
+        warn "ULA：$ula_file 内容为空或非法（应为 '接口 地址'）⇒ 不据此删除地址，保留记录供核对（如需重建请在升级/重装时从 managed unit 取证）。"
+        rec_state="invalid"
+        rec_remove=0
+      else
+        IFS=' ' read -r iface rec <<<"$parsed"
+        if _ula_addr_is_installer_shape "$rec"; then
+          rec_state="trusted"
+        else
+          warn "ULA：$ula_file 记录 '$rec' 非安装器形态（fdXX:…:1）⇒ 不据此删除地址，保留记录文件供核对。"
+          rec_state="foreign"
+          iface=""
+          rec=""
+        fi
+      fi
+    else
+      if _ula_record_clear_untrusted; then rec_state="removed"; else rec_state="kept"; fi
+    fi
+  fi
+  # 2) 旧位置：只提示，绝不读取内容、绝不删除（P2-04）
+  if [ -e "$legacy_file" ] || [ -L "$legacy_file" ]; then
+    _ula_legacy_hint || true
+  fi
+  # 3) managed unit 可信性（地址交叉取证要求**严格**判据；删 unit 只要求"可证明归属"，
+  #    以免卸载后残留 unit —— nlink>1 的 root 备份 unit 也能安全 unlink，备份 inode 仍在）。
+  if _ula_unit_owned "$unit"; then
+    unit_owned=1
+    _ula_stat_probe "$unit" 2>/dev/null || true
+    if umeta="$(_ula_meta_path "$unit")"; then
+      read -r uu ug um un udi <<<"$umeta"
+      case "$um" in
+        [0-7][0-7][0-7]) if [ "$uu" = "0" ] && [ ! -L "$unit" ]; then unit_removable=1; fi ;;
+      esac
+    fi
+    if _ula_unit_trusted "$unit"; then unit_ok=1; fi
+  fi
+  if [ "$unit_owned" = "1" ] && [ "$unit_ok" != "1" ]; then
+    if [ "$unit_removable" = "1" ]; then
+      warn "ULA：$unit 带归属标记且 root 属主，但不满足严格判据（单链接/组或其他不可写）⇒ 仍删除 unit（避免残留），不据此删地址。"
+    else
+      warn "ULA：$unit 带归属标记但无法证明归属（非 root 属主/符号链接/非常规文件）⇒ 保留，不据此删地址。"
+    fi
+  fi
+  if [ "$unit_owned" != "1" ] && [ "$unit_ok" != "1" ] && [ "$rec_state" = "none" ]; then
+    info "ULA：未发现本安装器管理的 ULA 记录/unit，跳过清理。"
+    return 0
+  fi
+  # 4) 前缀安装 = 纯文件模式 —— 只清理前缀内文件，绝不触碰宿主网络/systemd。
+  if [ -n "$INSTALL_ROOT" ]; then
+    if [ "$unit_removable" = "1" ]; then
+      rm -f -- "$unit"
+      _unit_remove_wants "$ula_unit"
+      info "ULA：已删除前缀内 unit $unit 与 *.wants 链接（未触碰宿主 systemd）。"
+    fi
+    if [ "$rec_state" = "trusted" ]; then
+      # 前缀模式是纯文件模式：受管记录可以删（不涉及宿主地址）。
+      rm -f -- "$ula_file" 2>/dev/null || true
+    fi
+    rmdir -- "$ULA_DIR" 2>/dev/null || true
+    info "ULA：前缀安装不触碰宿主地址（记录 iface=${iface:-} addr=${rec:-}）。"
+    return 0
+  fi
+  # 4b) 生产模式：没有可用于删地址的受管记录时，必须明确 WARN + 手工指引（P2-03）。
+  case "$rec_state" in
+    kept | foreign | none | removed | invalid)
+      addr_kept=1
+      warn "ULA：本次**未删除任何地址**（记录不可信/外来/缺失/损坏或已清理）。如接口上仍有本安装器的 ULA 残留，请手工核对后删除："
+      warn "     ip -6 addr show; ip -6 addr del <addr>/<plen> dev <iface>"
+      ;;
+  esac
+  # 5) 地址删除：仅 managed unit + 受管记录 一致（AND）。**2.4.9**：只有这一条路径会
+  #    显式执行 `ip -6 addr del`；unit 的 ExecStop 永远不参与（见第 6 步）。
+  if [ "$rec_state" = "trusted" ] && [ "$unit_ok" = "1" ]; then
+    # **2.4.9**：解析失败（多候选/无 ExecStart）必须只导致"拒绝删除"，不能因 `set -e`
+    # 让整个 uninstall 中止（unit 仍应被清理）。
+    ua="$(_ula_unit_addr "$unit")" || ua=""
+    ui="$(_ula_unit_iface "$unit")" || ui=""
+    if [ "$(_ula_norm_addr "$ua")" != "$(_ula_norm_addr "$rec")" ] || [ "$ui" != "$iface" ]; then
+      addr_kept=1
+      warn "ULA：记录地址/接口与 managed unit 不一致，拒绝删除 '$rec'（接口 $iface）；记录文件保留。"
+      warn "     如确认地址残留：ip -6 addr del $rec dev $iface"
+    elif ! command -v ip >/dev/null 2>&1; then
+      addr_kept=1
+      warn "ULA：未找到 ip 命令 ⇒ 未删除地址 '$rec'（接口 $iface）；如残留请手工删除。"
+    elif kaddr="$(_ula_kernel_addr "$iface" "$rec")" && [ -n "$kaddr" ]; then
+      if ip -6 addr del "$kaddr" dev "$iface" 2>/dev/null; then
+        info "ULA：已删除 $kaddr（接口 $iface）。"
+        rec_remove=1
+      else
+        addr_kept=1
+        warn "ULA：删除 $kaddr（接口 $iface）失败；请手工检查。记录文件保留。"
+      fi
+    else
+      # **2.4.9（P3-05）/ 2.5.0（P3-02）**：记录/unit 与内核仅前缀长度不同（如 /64 vs /48）时，
+      # 2.4.8 走"不在接口上（无需删除）"并删记录 ⇒ 地址残留且丢失唯一线索。2.4.9 只 WARN+保留；
+      # 2.5.0 起安装/auto/卸载统一按"忽略 plen 的同一地址"语义：这里已由 unit+记录一致授权，
+      # 直接按**内核文本**显式删除（不判外部、不把地址留成无主残留）。
+      if anyplen="$(_ula_kernel_addr_anyplen "$iface" "$rec")" && [ -n "$anyplen" ]; then
+        warn "ULA：记录地址 $rec 与接口 $iface 上的 $anyplen 仅前缀长度不同 ⇒ 视为同一地址，按内核文本删除（不判外部）。"
+        if ip -6 addr del "$anyplen" dev "$iface" 2>/dev/null; then
+          info "ULA：已删除 $anyplen（接口 $iface；内核 plen 与记录不同）。"
+          rec_remove=1
+        else
+          addr_kept=1
+          warn "ULA：删除 $anyplen（接口 $iface）失败；请手工检查。记录文件保留。"
+        fi
+      else
+        info "ULA：记录地址 $rec 不在接口 $iface 上（无需删除）。"
+        rec_remove=1
+      fi
+    fi
+  elif [ "$rec_state" = "trusted" ]; then
+    addr_kept=1
+    warn "ULA：无受信 managed unit 与记录交叉取证 ⇒ 不自动删除地址 '$rec'（接口 $iface）；记录文件保留。"
+    warn "     手工：ip -6 addr del $rec dev $iface    # 确认该地址确实是本安装器生成的"
+  fi
+  # 6) unit：可证明归属 ⇒ **disable + 删除（绝不 stop）**；无法证明归属 ⇒ 保留并 WARN。
+  #    **2.4.9（P2-01）**：2.4.8 在此处执行 `systemctl stop`；已部署的旧 unit 含
+  #    `ExecStop=ip -6 addr del ...`，于是所有"代码决定保留地址"的分支都被 ExecStop 反制
+  #    （记录缺失/nlink>1/外来）。现在：
+  #      * 正常受管路径：地址已在第 5 步**显式**删除（删除权只来自 unit+记录 AND）；
+  #      * 保留路径：只 `disable`（不执行 ExecStop）+ 删 unit + daemon-reload；
+  #      * 旧 unit 兼容：不调用 stop ⇒ ExecStop 不会运行；unit 文件删除后不再随启动恢复。
+  #    这样"地址删除"只可能由第 5 步的显式授权发生，语义与 README/PACKAGING 一致。
+  if [ "$unit_removable" = "1" ]; then
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl disable "$ula_unit" 2>/dev/null || true
+    fi
+    rm -f -- "$unit"
+    _unit_remove_wants "$ula_unit"
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl daemon-reload 2>/dev/null || true
+    fi
+    if [ "$addr_kept" = "1" ]; then
+      warn "ULA：已 disable 并删除 $unit（**未执行 systemctl stop/ExecStop**）；地址未被本安装器删除，按上面的手工指引处理。"
+      # **2.5.0（P3-11）**：把"保留地址"的**时效**说清楚 —— unit 文件已删，重启后不会再加回来。
+      warn "     **地址只在本次开机内保留**：$unit 已删除，重启后不再自动恢复；如需持久化，请保留 unit（或手工写入 /etc/network/interfaces），或重装时用 EBP_ULA_FORCE=1 重新生成。"
+    fi
+  elif [ "$unit_owned" != "1" ] && { [ -e "$unit" ] || [ -L "$unit" ]; }; then
+    info "ULA：$unit 不是本安装器管理（缺归属标记），保留不动。"
+  fi
+  # 7) 记录文件：只删"受管且地址已处理"；损坏态/外来/保留类一律不删（P2-03/P3-03/P3-04）。
+  if [ "$rec_remove" = "1" ] && [ "$rec_state" = "trusted" ]; then
+    rm -f -- "$ula_file" 2>/dev/null || true
+  fi
+  rmdir -- "$ULA_DIR" 2>/dev/null || true
+  return 0
+}
+
 
 uninstall() {
   require_root
@@ -1337,10 +2456,11 @@ uninstall() {
   # `$SERVICE_DIR/*.wants/` 下建 symlink（指向宿主绝对路径，前缀内是悬空链接）。
   # uninstall 一并清理它，避免前缀内留下指向已删除 unit 的残链。
   if [ -n "$INSTALL_ROOT" ]; then
-    rm -f "$SERVICE_DIR"/*.wants/"$SERVICE" 2>/dev/null || true
+    _unit_remove_wants "$SERVICE"
   fi
   # 前缀模式的 daemon-reload 也跳过：宿主 systemd 看不到前缀 unit，无需触碰。
   if [ -z "$INSTALL_ROOT" ] && command -v systemctl >/dev/null 2>&1 && [ "$have_unit" = "1" ]; then systemctl daemon-reload 2>/dev/null || true; fi
+  uninstall_ula
   rm -f "$BIN_DST"
   rm -rf "$WEB_DST"
   if [ "$PURGE" = "1" ]; then
@@ -1353,6 +2473,314 @@ uninstall() {
   prune_empty_app_dirs
   return 0
 }
+
+
+# ============================================================================
+# **2.4.3（ULA）**：全新安装自动生成/持久化 ULA IPv6，并让 [::]:53 自动监听
+#
+# **2.4.4 加固 / 2.4.5 边界收紧**：
+#   * 生成地址即**规范化**（`fd` + 三个 16 位组按 `%x` 输出），记录/unit 用内核文本
+#     ⇒ 与本机 `ip -o` 输出逐字节一致（自管理判据不再因前导零失效）；
+#   * 已存在记录按**规范化比较**（可自愈 2.4.3 的非规范记录），且外部 ULA 判据覆盖
+#     `fc00::/7`；
+#   * 不覆盖/不启用**用户手写**的 `ebpdns-ula.service`（缺归属标记 ⇒ 只加运行期地址）；
+#   * 测试钩子 `EBP_ULA_FORCE_SYSTEMD=1` 允许在无 /run/systemd/system 的环境里验证
+#     unit 生成（仅测试；生产默认仍要求真实 systemd）。
+# ============================================================================
+# ============================================================================
+# **2.5.0（P2-01）**：默认升级（fresh=0 且无 EBP_ULA_FORCE）也必须校准已部署的 ULA unit。
+#
+# 2.4.9 的缺陷（ADVERSARIAL-249 P2-01）：`auto_configure_ula` 在 fresh!=1 && FORCE!=1 时
+# 直接 return，**从不读取/重写已部署的旧 unit**；而 MIGRATION/README/Web 却声称"升级时安装器
+# 会重写为无 ExecStop 版本"。237 只是因为部署脚本显式用了 `EBP_ULA_FORCE=1` 才没有 ExecStop。
+#
+# 2.5.0 语义：
+#   * 只要 unit 存在且可证明是本安装器产物（首行归属标记；或 2.4.3/2.4.4 的旧模板签名：
+#     `ip -6 addr add …` + `ip -6 addr del …`、root 属主、地址为安装器形态且当前在接口上），
+#     就重写为 2.5.0 模板（**无 ExecStop**），保留地址与记录，WARN 告知；
+#   * 不受 fresh/FORCE 限制，不需要 FORCE；FORCE 仅用于"无记录/外部地址"后的重新生成；
+#   * 非本安装器 unit（无标记且无旧模板签名）一律保留不动；
+#   * 记录/unit 与内核仅前缀长度不同 ⇒ 以**内核文本**校准记录与 unit（P3-02）。
+#
+# 只写 unit 文件（原子写）+ `systemctl daemon-reload`；**不 enable/start/stop**，不碰地址。
+# ============================================================================
+ula_refresh_unit_on_upgrade() {
+  local uname="" unit="" rec="" iface="" addr="" kaddr="" owned=0 execstop=0 have_rec=0
+  local meta="" u="" g="" m="" n="" devino="" ipbin="" ub="" have_file=0
+  [ -n "$INSTALL_ROOT" ] && return 0
+  case "${EBP_ULA:-auto}" in
+    off | 0 | false | no) return 0 ;;
+  esac
+  # 缺 fd ⇒ fail-closed（不写 unit、不改记录；只 WARN 一次）。
+  _ula_fd_require || return 0
+  # 记录目录可能尚未创建（单独调用/测试）：与安装流程一致，先确保 root-only 目录；
+  # 失败不阻断 unit 校准（记录写入会单独 WARN）。
+  ula_record_dir_prepare >/dev/null 2>&1 || true
+  uname="$(_ula_unit_name)" || {
+    warn "ULA：unit 名非法（EBP_ULA_UNIT_NAME）⇒ 跳过升级期 unit 校准（fail-closed）。"
+    return 0
+  }
+  unit="$SERVICE_DIR/$uname"
+  if [ -e "$unit" ] || [ -L "$unit" ]; then have_file=1; fi
+  if [ "$have_file" != "1" ]; then
+    info "ULA：升级未发现已部署的 $uname（不重建；如需生成 unit：EBP_ULA_FORCE=1 ./install.sh start）。"
+    return 0
+  fi
+  if [ -L "$unit" ] || [ ! -f "$unit" ]; then
+    warn "ULA：$unit 不是普通文件（符号链接/目录等）⇒ 不校准、保留原状。"
+    return 0
+  fi
+  # 地址来源：受管记录优先；无受管记录时退回 unit 的 ExecStart（迁移已在安装流程前段尝试）。
+  if rec="$(_ula_record_ready)"; then
+    have_rec=1
+  else
+    rec="$(_ula_unit_addr_dev "$unit" 2>/dev/null)" || {
+      warn "ULA：$unit 存在但无法从 ExecStart 解析出 'iface addr' ⇒ 不校准、保留原 unit。"
+      return 0
+    }
+  fi
+  iface="${rec%% *}"
+  addr="${rec##* }"
+  [ -n "$iface" ] && [ -n "$addr" ] || return 0
+  if ! _ula_addr_is_installer_shape "$addr"; then
+    info "ULA：$unit 的地址 '$addr' 非安装器形态（fdXX:…:1）⇒ 非本安装器管理，保留不动。"
+    return 0
+  fi
+  command -v ip >/dev/null 2>&1 || {
+    warn "ULA：未找到 ip 命令 ⇒ 无法核对地址，跳过升级期 unit 校准。"
+    return 0
+  }
+  if ! kaddr="$(_ula_kernel_addr_anyplen "$iface" "$addr")" || [ -z "$kaddr" ]; then
+    warn "ULA：$unit 的地址 $addr 当前不在接口 $iface 上 ⇒ 不重写 unit（避免改变启动语义）。"
+    return 0
+  fi
+  _ula_unit_owned "$unit" && owned=1
+  grep -q '^ExecStop=' "$unit" 2>/dev/null && execstop=1
+  if [ "$owned" = "1" ]; then
+    if ! _ula_unit_trusted "$unit"; then
+      warn "ULA：$unit 带归属标记但不可信（要求 root 属主、单链接、组/其他不可写）⇒ 不重写、保留原状。"
+      return 0
+    fi
+  else
+    # 旧版（2.4.3/2.4.4）unit 没有归属标记：必须有旧模板签名 + root 属主 + 组/其他不可写。
+    _ula_stat_probe "$unit" 2>/dev/null || return 0
+    meta="$(_ula_meta_path "$unit")" || return 0
+    read -r u g m n devino <<<"$meta"
+    case "$m" in [0-7][0-7][0-7]) ;; *) return 0 ;; esac
+    if [ "$u" != "0" ] || [ $((8#$m & 8#22)) -ne 0 ]; then
+      info "ULA：$unit 非 root 属主或组/其他可写 ⇒ 不重写、保留原状。"
+      return 0
+    fi
+    if ! grep -q 'ip -6 addr add' "$unit" 2>/dev/null || ! grep -q 'ip -6 addr del' "$unit" 2>/dev/null; then
+      info "ULA：$unit 不是本安装器管理（无归属标记且无旧版安装器签名）⇒ 保留不动。"
+      return 0
+    fi
+  fi
+  if [ "$owned" = "1" ] && [ "$execstop" = "0" ]; then
+    # 已是 2.5.0 形态：不重写 unit；补齐缺失记录 / 仅当记录与内核 plen 不同（P3-02）时自愈。
+    if [ "$have_rec" = "1" ]; then
+      if [ "$kaddr" != "$addr" ]; then
+        if ula_record_write "$iface $kaddr"; then
+          warn "ULA：记录 $addr 与接口 $iface 上的 $kaddr 仅前缀长度不同 ⇒ 已按内核文本更新记录（同一地址，不判外部）。"
+        else
+          warn "ULA：记录 $addr 与内核 $kaddr 前缀长度不同，但记录更新失败（保留原记录）。"
+        fi
+      fi
+      return 0
+    fi
+    # **2.5.0（P2-01 "无 managed 记录"）**：unit 已是 2.5.0 形态但记录缺失 ⇒ 从 unit 取证补写，
+    # 让后续升级/卸载有 root-only 记录可交叉验证（不覆盖任何已有文件）。
+    if [ ! -e "$ULA_FILE" ]; then
+      if ula_record_write "$iface $kaddr"; then
+        warn "ULA：受管 unit 存在但记录缺失 ⇒ 已从 ExecStart 取证补写 $ULA_FILE（root:root 0600）。"
+      else
+        warn "ULA：受管 unit 存在但记录缺失，补写 $ULA_FILE 失败（下次安装/升级重试）。"
+      fi
+    fi
+    return 0
+  fi
+  ipbin="$(command -v ip)"
+  ub="$(_ula_unit_body "$kaddr" "$iface" "$ipbin")"
+  if ! _ula_write_unit "$unit" "$ub"; then
+    warn "ULA：重写 $unit 失败（保留原 unit；地址/记录未动）。"
+    return 0
+  fi
+  # 记录：只更新"就绪"或"缺失"的记录；nlink>1 等保留类**不覆盖**（P2-02 可重试判据）。
+  if [ "$have_rec" = "1" ] || [ ! -e "$ULA_FILE" ]; then
+    if ! ula_record_write "$iface $kaddr"; then
+      warn "ULA：记录 $ULA_FILE 更新失败（保留原记录；地址/unit 已处理）。"
+    fi
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload 2>/dev/null || true
+  fi
+  warn "ULA：已将已部署的 $uname 重写为 2.5.0 模板（**无 ExecStop**；地址/记录保留：$iface $kaddr）；未 stop/start、未改动地址。"
+  return 0
+}
+
+auto_configure_ula() {
+  local fresh="${1:-0}"
+  if [ "$fresh" != "1" ] && [ "${EBP_ULA_FORCE:-0}" != "1" ]; then
+    info "ULA：非全新安装，跳过自动生成（保留现有 listen/地址）。"
+    # **2.5.0（P2-01）**：默认升级也必须把已部署的旧 unit 校准为 2.5.0 模板（无 ExecStop）。
+    # 不需要 EBP_ULA_FORCE；FORCE 只用于"无记录/外部地址"场景的重新生成。
+    ula_refresh_unit_on_upgrade || true
+    return 0
+  fi
+  if [ -n "$INSTALL_ROOT" ]; then
+    info "ULA：EBP_INSTALL_ROOT 前缀安装跳过主机网络/地址配置。"
+    return 0
+  fi
+  local mode="${EBP_ULA:-auto}"
+  case "$mode" in
+    off | 0 | false | no)
+      info "ULA：已通过 EBP_ULA=off 关闭。"
+      return 0
+      ;;
+  esac
+  if [ "${EBP_ULA_SYSTEMD:-1}" = "0" ]; then
+    info "ULA：EBP_ULA_SYSTEMD=0，只添加运行期地址，不写 systemd。"
+  else
+    # **2.4.9**：unit 名（测试缝）非法时**在加地址/写记录之前** fail-closed，
+    # 避免"地址已加、unit 名非法导致无持久化"的半成品。
+    if ! _ula_unit_name >/dev/null; then
+      warn "ULA：unit 名非法（EBP_ULA_UNIT_NAME）⇒ 跳过自动 ULA（不改地址、不写记录）。"
+      return 0
+    fi
+  fi
+  command -v ip >/dev/null 2>&1 || {
+    warn "ULA：未找到 ip 命令，跳过自动 IPv6 地址。"
+    return 0
+  }
+  if [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)" = "1" ]; then
+    warn "ULA：IPv6 已禁用（disable_ipv6=1），跳过自动 ULA。"
+    return 0
+  fi
+  local iface="${EBP_ULA_IFACE:-}"
+  if [ -z "$iface" ]; then
+    iface="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+  fi
+  if [ -z "$iface" ]; then
+    iface="$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+  fi
+  [ -n "$iface" ] || {
+    warn "ULA：未找到默认路由接口，跳过（可设 EBP_ULA_IFACE）。"
+    return 0
+  }
+  local addr="" managed=0 rec_iface="" rec_addr="" kaddr="" rec_line=""
+  # **2.4.6/2.4.8**：没有 root-only 记录目录/属性工具 ⇒ fail closed（不改地址、不写记录）。
+  if ! ula_record_dir_prepare; then
+    warn "ULA：无安全的 root-only 记录目录 ⇒ 跳过自动 ULA（不改地址、不写记录）。"
+    return 0
+  fi
+  # 新位置（严格 root:root 0600）→ 旧位置仅提示（不读内容）；缺失时只从 managed unit 取证。
+  # 不可信记录不参与地址决策，且不因"不可信"删除地址（P3-03：nlink>1 等一律保留文件）。
+  if rec_line="$(ula_managed_record_line)"; then
+    IFS=' ' read -r rec_iface rec_addr <<<"$rec_line"
+  fi
+  # **2.4.8（P3-02）**：接管/写 unit 的形态门 —— 只接受安装器生成的 `fdXX:…:1`。root 手写的
+  # 公网 IPv6 记录（或损坏记录）只被读出，**不接管、不写 unit、不删地址**。
+  if [ -n "$rec_addr" ] && ! _ula_addr_is_installer_shape "$rec_addr"; then
+    warn "ULA：记录地址 '$rec_addr' 非安装器形态（fdXX:…:1）⇒ 不接管、不写 unit、不改地址。"
+    rec_iface=""
+    rec_addr=""
+  fi
+  # 1) 记录地址仍在本接口上 ⇒ 自管理（规范化比较；用内核文本重写记录 = 自愈）。
+  #    **2.5.0（P3-02）**：同一地址、仅前缀长度不同也算"本安装器管理"（不再判成外部 ULA）；
+  #    此时用**内核文本**更新记录/unit（`addr="$kaddr"`），随后正常写记录/写 unit。
+  if [ -n "$rec_iface" ] && [ -n "$rec_addr" ] && [ "$rec_iface" = "$iface" ]; then
+    if kaddr="$(_ula_kernel_addr "$iface" "$rec_addr")" && [ -n "$kaddr" ]; then
+      addr="$kaddr"
+      managed=1
+      info "ULA：接口 $iface 已有本安装器管理的 ULA $addr，复用（不重复添加）。"
+    elif kaddr="$(_ula_kernel_addr_anyplen "$iface" "$rec_addr")" && [ -n "$kaddr" ]; then
+      addr="$kaddr"
+      managed=1
+      warn "ULA：记录/unit 的 $rec_addr 与接口 $iface 上的 $kaddr 仅前缀长度不同 ⇒ 视为同一受管地址（不判外部），按内核文本更新记录/unit。"
+    fi
+  fi
+  # 2) 记录缺失/失效：接口上已有别的 ULA ⇒ 外部地址，只复用，不接管。
+  #    **2.4.9（P3-02）**：提示必须准确 —— `EBP_ULA_FORCE=1` **不会**接管外部地址，
+  #    也不会为已有外部 ULA 的接口生成新地址/记录/unit。运维要先手工移除或换接口。
+  if [ "$managed" != "1" ]; then
+    local existing=""
+    existing="$(_ula_iface_addrs "$iface")"
+    existing="${existing%%$'\n'*}"
+    if [ -n "$existing" ]; then
+      info "ULA：接口 $iface 已有外部 ULA $existing，仅复用；不接管/不写记录/不建 unit。"
+      info "ULA：外部地址**不会自动接管**（EBP_ULA_FORCE=1 也不会）：如需本安装器管理，请先手工移除该外部地址，或用 EBP_ULA_IFACE=<其它接口> 指定新接口后重跑。"
+      info "ULA 监听：模板 listen.udp6/tcp6=[::]:53 已覆盖 ${existing%%/*}（无需改配置）。"
+      return 0
+    fi
+    local hex="" g2="" g3="" prefix=""
+    hex="$(od -An -N5 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+    [ "${#hex}" = "10" ] || {
+      warn "ULA：无法生成随机前缀，跳过。"
+      return 0
+    }
+    # **2.4.4**：按整数取组并输出 ⇒ 规范形式（无前导零），与内核文本一致。
+    # 第一组固定为 `fd` + 1 字节（必须保留 2 位十六进制：`fd08` 是 hextet 0xFD08，
+    # 不能写成 `fd8`=0x0FD8 —— 那样首字节就不是 0xFD，不再是 ULA）。
+    b1=$((16#${hex:0:2}))
+    g2=$((16#${hex:2:4}))
+    g3=$((16#${hex:6:4}))
+    printf -v prefix 'fd%02x:%x:%x' "$b1" "$g2" "$g3"
+    addr="${prefix}::1/64"
+    if ip -6 addr add "$addr" dev "$iface" 2>/dev/null; then
+      kaddr="$(_ula_kernel_addr "$iface" "$addr")"
+      if [ -n "$kaddr" ]; then addr="$kaddr"; fi
+      info "ULA：已生成并添加 $addr（接口 $iface）。"
+      managed=1
+    else
+      warn "ULA：无法为 $iface 添加 $addr（可能已存在/无权限），跳过。"
+      return 0
+    fi
+  fi
+  local bare="${addr%%/*}"
+  if [ "$managed" = "1" ]; then
+    if ! ula_record_write "$iface $addr"; then
+      warn "ULA：写入 $ULA_FILE（root:root 0600）失败；地址仅当前运行期有效。"
+    fi
+  fi
+  if [ "$managed" = "1" ] && [ "${EBP_ULA_SYSTEMD:-1}" != "0" ] && [ "${SYSTEMD_MODE:-auto}" != "off" ] &&
+    command -v systemctl >/dev/null 2>&1 &&
+    { [ -d /run/systemd/system ] || [ "${EBP_ULA_FORCE_SYSTEMD:-0}" = "1" ]; }; then
+    local unit="" ula_unit="" ipbin="" uname=""
+    uname="$(_ula_unit_name)" || {
+      warn "ULA：unit 名非法（EBP_ULA_UNIT_NAME）⇒ 不写 unit；地址仅当前运行期有效。"
+      return 0
+    }
+    unit="$SERVICE_DIR/$uname"
+    ula_unit="$uname"
+    if [ -f "$unit" ] && ! _ula_unit_owned "$unit"; then
+      warn "ULA：$unit 已存在且不是本安装器创建（首行缺归属标记）⇒ 不覆盖/不启用；地址仅当前运行期有效。"
+    else
+      ipbin="$(command -v ip)"
+      local ub=""
+      ub="$(_ula_unit_body "$addr" "$iface" "$ipbin")"
+      if ! _ula_write_unit "$unit" "$ub"; then
+        warn "ULA：写入 $unit 失败；地址仅当前运行期有效。"
+      else
+        systemctl daemon-reload 2>/dev/null || true
+        if systemctl enable --now "$ula_unit" >/dev/null 2>&1; then
+          info "ULA：已创建并启用 $ula_unit（重启后自动恢复；unit 不含 ExecStop，地址删除只由 uninstall 显式授权）。"
+        else
+          warn "ULA：$ula_unit 启用失败；地址仅当前运行期有效。"
+        fi
+      fi
+    fi
+  else
+    info "ULA：未使用 systemd；地址仅当前运行期有效（可自行写入 /etc/network/interfaces 持久化）。"
+  fi
+  if [ -f "$CONF_FILE" ]; then
+    info "ULA 监听：模板 listen.udp6/tcp6=[::]:53 已覆盖 $bare（无需改配置）。"
+  fi
+  if [ "$managed" = "1" ] && _ula_kernel_addr "$iface" "$addr" >/dev/null 2>&1; then
+    info "ULA 地址已生效：$bare"
+  fi
+  return 0
+}
+
 
 # ============================================================================
 # 参数解析（fail-closed；抽成独立函数以便脚本级单测）
@@ -1540,6 +2968,8 @@ main() {
 
   # 2) 目录（含 BIN_DST 的父目录；临时前缀 EBP_INSTALL_ROOT 下也成立）。
   install -d -m 0755 "$(dirname "$BIN_DST")" "$WEB_DST" "$CONF_DIR" "$STATE_DIR"
+  # **2.4.6（P2-01）**：root-only 记录目录（0700 root:root），先建目录再谈记录。
+  ula_record_dir_prepare || true
 
   # 3) 二进制 + 前端静态资源。
   log "安装二进制 -> $BIN_DST"
@@ -1554,13 +2984,14 @@ main() {
   fi
 
   # 4) 配置（不覆盖已有配置）。
-  local tpl_cfg
+  local tpl_cfg CONF_WAS_NEW=0
   tpl_cfg="$(dirname "$0")/etc/ebpdns/config.json"
   if [ ! -f "$CONF_FILE" ]; then
     if [ -f "$tpl_cfg" ]; then
       log "安装默认配置 -> $CONF_FILE"
       install -m 0640 "$tpl_cfg" "$CONF_FILE"
       chown_service "$CONF_FILE"
+      CONF_WAS_NEW=1
     fi
     if [ "$DO_MIGRATE" = "1" ] || [ "$DO_ADOPT" = "1" ]; then
       warn "本次是**全新安装**（$CONF_FILE 不存在）：迁移/覆盖旗标无事可做（已装包内默认配置）。"
@@ -1580,6 +3011,10 @@ main() {
   # 4b) **2.2.0 终审（P1）**：前缀安装的配置路径隔离（不改生产安装的配置）。
   #     必须在 `postinstall_check_config` 之前：随后的 check-config 也会读这些路径。
   _rewrite_prefix_config "$CONF_FILE" || exit 1
+  # **2.4.8（P2-01/P2-02）**：每次安装/升级都尝试迁移/重建 ULA 记录（唯一权威 = managed
+  # unit；失败不留半成品、下一次重试）。纯文件操作，不碰网络。
+  ula_migrate_legacy_record || true
+  auto_configure_ula "$CONF_WAS_NEW" || true
 
   # 5) 状态目录属主。
   chown_r_service "$STATE_DIR"
@@ -1651,6 +3086,21 @@ main() {
   fi
 
   log "安装完成。版本：$("$BIN_DST" --version 2>/dev/null || echo unknown)"
+  # **2.2.7（P0 按用户要求保留默认值，仅告警）**：随包默认配置为
+  # `api.host="0.0.0.0"` + `api.token=""` ⇒ 全新安装即**无认证控制面**。
+  # 本安装器刻意**不**改默认值（用户明确要求保持出厂默认），但必须在安装输出中提示风险。
+  if [ -f "$CONF_FILE" ]; then
+    local _api_host _api_token
+    # **2.2.8（P3-06）**：结构化读取顶层 api.host / api.token（压缩/重排/诱饵安全）。
+    {
+      IFS= read -r _api_host || _api_host=""
+      IFS= read -r _api_token || _api_token=""
+    } < <(_api_bind_from_config "$CONF_FILE")
+    if [ "$_api_host" = "0.0.0.0" ] && [ -z "$_api_token" ]; then
+      warn "**安全告警**：默认配置把 API 控制面绑定在 0.0.0.0 且 api.token 为空 —— 能访问 TCP/8353 的主机可无认证读配置/改规则/重启服务。"
+      warn "  生产/联网环境请二选一：① 在 $CONF_FILE 的 api.token 写入强随机 token（重启生效）；② 把 api.host 改为 127.0.0.1 并经反向代理/SSH 隧道访问。"
+    fi
+  fi
   if [ "$SERVICE_ACCOUNT_OK" = "0" ]; then
     warn "本次安装**未能创建专用运行账号**：服务当前以 root 运行（unit/chown 已降级），请尽快补建账号后重跑。"
   fi
@@ -1670,4 +3120,12 @@ main() {
   return 0
 }
 
-main "$@"
+# **2.5.0（P3-12）**：只有**直接执行**才进入 main。
+# 2.4.9 的测试夹具用 `sed '/^main "\$@"$/d'` 去掉末行再 source —— 一旦末行形式变化就失配，
+# 以 root source 时会**真的执行安装**。现在由脚本自身判定：
+#   * `bash install.sh …` / `./install.sh …`：BASH_SOURCE[0] == $0 ⇒ 执行 main；
+#   * `. install.sh`（测试 source）：BASH_SOURCE[0] != $0 ⇒ 只加载函数，不执行 main；
+#   * `bash -s` / 管道执行：BASH_SOURCE[0] 为空 ⇒ 执行 main（保持 `curl | bash` 可用）。
+if [ "${BASH_SOURCE[0]:-}" = "$0" ] || [ -z "${BASH_SOURCE[0]:-}" ]; then
+  main "$@"
+fi

@@ -1,5 +1,17 @@
 # ebpdns 2.2.3 Web 控制台（Leptos）页面实现接口约定
 
+> **2.5.0 说明**：本版 **API/键集/协议契约无变更**（`/api/status` 36 键、`/api/config`
+> 83 键、上游 34/enabled 29、`counters` 43 键；`crates/` 无源码变更）；2.5.0 只修安装器
+> ULA 语义（默认升级重写旧 `ExecStop` unit；plen 统一；单行记录；unit 名拒绝系统 unit；
+> fd WARN 一次；保留路径时效 WARN），记录仍在 `/etc/ebpdns-ula/`
+>（root:root 0700 + 记录 0600），详见 `docs/PACKAGING.md §3.0`。P0（模板
+> `api.host="0.0.0.0"` + `api.token=""`）按用户要求保留；`api.token` 的认证边界
+>（无 token ⇒ 401）不变。
+>
+> **2.4.9 说明**：2.4.9 只修安装器 ULA 卸载语义（unit 无 `ExecStop`；卸载不 `stop`；
+> 缺 fd 时全动作 fail-closed；FORCE 不接管外部 ULA；空记录重建/卸载保留；unit 取证仅
+> `ExecStart`），API/键集/协议契约无变更。
+
 本文是**前端与后端的唯一字段契约**，同时是四道机器门禁的输入：
 
 - `scripts/_interface_keys.py`：从本文件的 `STATUS_KEYS` / `COUNTERS_KEYS` / `RULES_KEYS` /
@@ -31,11 +43,13 @@
 | 项 | 约定 |
 |---|---|
 | Base URL | 来自配置 `api.host` / `api.port`（出厂模板 `0.0.0.0:8353`；模板 `token` 为空，部署后请设置 token 或改回环），**不是固定端口** |
-| 鉴权 | 除 `/api/health` 外全部需要 token（`/metrics` 也要）：`Authorization: Bearer <token>` 或 `?token=` |
+| 鉴权 | 除 `/api/health` 外全部需要 token（`/metrics` 也要）：**仅** `Authorization: Bearer <token>` 或 `X-Api-Key: <token>`。**`?token=` 已停用**（2.2.7 起；带 query token 按未认证处理 → **401**，且不会回显/记录凭据） |
 | 写操作 | `POST`/`PUT`/`DELETE` 还要过 CSRF/同源校验；无 `Origin` 的非浏览器客户端按设计放行 |
 | 读操作 | `Host` 必须可信（环回/私网/`.local`）；有 `Origin` 时按同源判定 |
 | 响应 | 一律 JSON；错误体 `{"error": "<文案>"}`（409 结构化体例外，见 §5） |
 | 缓存头 | 所有错误响应带 `Cache-Control: no-store` 与 CSP/XCTO 等安全头 |
+| **请求体上限** | JSON body ≤ **2 MiB**（`Content-Length` 与 `Transfer-Encoding: chunked` / HTTP/2 无长度**同口径**，由守卫流式计数）；超限 → **413 JSON**（`{"error":"请求体过大…"}`）。axum 外层 16 MiB 仅作兜底硬限，业务上限始终 2 MiB |
+| **控制面限速** | 进程级固定 1 s 窗口（认证之后）：`POST /api/query` **50/s**、`POST /api/reprobe` **5/s**、全部写方法（`POST`/`PUT`/`DELETE /api/*`）**30/s**；超限 → **429 + `Retry-After: 1`** JSON。读端点不限速 |
 
 **版本来源**：`/api/status.version` 与 `/api/about` 均取 `env!("CARGO_PKG_VERSION")`，
 前端版本串由 `web/build.rs` 注入的 `EBPDNS_VERSION` 提供，二者同源于根 `Cargo.toml`。
@@ -459,21 +473,26 @@ WAL 尾部截断记在日志 `tail_records`，不混入 `failed`。
 
 ## 4. 其余读端点
 
-### 4.1 `GET /api/config`（82 键）
+### 4.1 `GET /api/config`（83 键）
 
 **动态口径**：
 
 <!-- CONFIG_KEYS_BEGIN -->
-- 随包模板键数：**80**
+- 随包模板键数：**81**
 - 运行期自动补的键数：**2**（`rule_local_file` / `rule_sub_file`）
-- `/api/config` 顶层键数：**82**（= 模板 80 + 运行期 2）
+- `/api/config` 顶层键数：**83**（= 模板 81 + 运行期 2）
 <!-- CONFIG_KEYS_END -->
 
-磁盘 `config.json` 通常 81 键：模板 80 减去 `rules`（v2→v3 迁到 `state/rules.json`）+ 2 个运行期路径键。
+磁盘 `config.json` 通常 82 键：模板 81 减去 `rules`（v2→v3 迁到 `state/rules.json`）+ 2 个运行期路径键。
 `/api/config.rules` 由真源派生后补回，所以 API 比磁盘多 1 键。
 
-> **2.2.6（P2-A2）**：模板新增 `negative_mixed_policy`（`nodata` 默认 / `servfail`），
-> 因此模板 79→**80**、API 81→**82**；生产配置随部署补齐该键（显式默认，不改变行为）。
+> **2.3.0（P3-03）**：模板新增 `nat64_prefixes`（默认 `["64:ff9b::/96"]`），
+> 因此模板 80→**81**、API 82→**83**；`api.trusted_proxies`（默认 `[]`）是 `api` 子键，
+> 不改变顶层键数。生产配置随部署补齐该键（显式默认，不改变行为）。
+>
+> **2.3.1（P3-04）**：schema `v3→v4` 迁移为**升级配置**补 `api.trusted_proxies: []`
+> 子键（新装/升级形状一致；顶层键数不变：模板仍 81、`/api/config` 仍 83）。
+> `config_version` 的出厂/当前值为 **4**。
 
 > **2.2.0**：缓存策略只剩 `s3fifo`。`partitioned`（含 `partition`）与 `tinylfu`
 > （含 `w-tinylfu` / `wtinylfu`）以及 `lru` 在启动、`check-config`、`PUT /api/config`
@@ -482,14 +501,14 @@ WAL 尾部截断记在日志 `tail_records`，不混入 `failed`。
 
 | 归属 | 数量 | 说明 |
 |---|---:|---|
-| 可写（`CFG_WRITABLE` 的非别名额，全部在模板内） | 72 | `PUT` 生效并落盘（= 82 − 10 只读） |
+| 可写（`CFG_WRITABLE` 的非别名额，全部在模板内） | 73 | `PUT` 生效并落盘（= 83 − 10 只读） |
 | 只读（`CFG_READONLY`） | 10 | 模板内 8（`api` / `cache_file` / `config_version` / `dns_port` / `listen` / `state_dir` / `state_persist` / `web_root`）+ 运行期注入 2（`rule_local_file` / `rule_sub_file`）；保存时**不改内存与磁盘**，响应里单列 `readonly_keys` + `readonly_detail` |
-| 受支持别名（可写、不回显） | 5 | `cb_fails` / `cb_open_s` / `warmup_enabled` / `warmup_queries` / `warmup_timeout_ms`（**不在** `/api/config` 键集里，也不计入 81） |
+| 受支持别名（可写、不回显） | 5 | `cb_fails` / `cb_open_s` / `warmup_enabled` / `warmup_queries` / `warmup_timeout_ms`（**不在** `/api/config` 键集里，也不计入 83） |
 
 > 历史版本移除的配置键不再逐一点名：旧配置里残留的未知顶层键按**通用规则**处理
 > （`check-config`/启动只 WARN 并忽略，不改写配置文件）。
 
-**82 键表（类型 / 出厂值 / 归属）**：
+**83 键表（类型 / 出厂值 / 归属）**：
 
 | 键 | 类型 | 出厂值 | 归属 |
 |---|---|---|---|
@@ -497,7 +516,7 @@ WAL 尾部截断记在日志 `tail_records`，不混入 `failed`。
 | `adaptive_timeout` | bool | `true` | 可写 |
 | `adaptive_timeout_k` | float | `8.0` | 可写 |
 | `adaptive_timeout_min_ms` | int | `1500` | 可写 |
-| `api` | object | `{"host":"0.0.0.0","port":8353,"token":""}` | 只读 |
+| `api` | object | `{"host":"0.0.0.0","port":8353,"token":"","trusted_proxies":[]}` | 只读 |
 | `bootstrap_dns` | array | `["223.5.5.5:53"]` | 可写 |
 | `cache_file` | str | `/var/lib/ebpdns/ebpdns-cache.json` | 只读 |
 | `cache_persist` | bool | `true` | 可写 |
@@ -510,7 +529,7 @@ WAL 尾部截断记在日志 `tail_records`，不混入 `failed`。
 | `circuit_fails` | int | `3` | 可写 |
 | `circuit_open_max_s` | int | `120` | 可写 |
 | `circuit_open_s` | int | `30` | 可写 |
-| `config_version` | int | `3` | 只读 |
+| `config_version` | int | `4` | 只读 |
 | `dns_port` | int | `53` | 只读 |
 | `dnssec_0x20` | bool | `true` | 可写 |
 | `dnssec_cache_variants` | bool | `true` | 可写（**阶段 3-14**：DO 位参与缓存键；`false` = 退回"共用条目"旧行为） |
@@ -534,6 +553,8 @@ WAL 尾部截断记在日志 `tail_records`，不混入 `failed`。
 | `log_format` | str | `"plain"` | 可写 |
 | `log_level` | str | `"info"` | 可写 |
 | `max_parallel_upstreams` | int | `4` | 可写 |
+| `nat64_prefixes` | array | `["64:ff9b::/96"]` | 可写（**2.3.0（P3-03）新增 / 2.3.1（P3-03）扩展**：RFC 6052 `/32 /40 /48 /56 /64 /96` 前缀，主机位必须为 0，自定义**最多 16 条**；WKP 始终生效且不占名额。`GET` 返回**完整生效集合**（WKP 在前 + 自定义项），原样 PUT 幂等；非法 ⇒ 400 / rc=2；控制台无控件） |
+| `negative_mixed_policy` | str | `"nodata"` | 可写（**2.2.6（P2-A2）**：`nodata` \| `servfail`） |
 | `neg_ttl_max` | int | `300` | 可写 |
 | `nxdomain_quorum` | int | `2` | 可写 |
 | `padding` | bool | `true` | 可写 |
@@ -740,6 +761,67 @@ shard_imbalance
 缺 `addr`、只给 `name` 的请求会走"手动分支"，把 `addr` 兜底成 `223.5.5.5`（历史 Python 行为），
 所以只给 `host` 会**静默建成 223.5.5.5**；`addr` 与 `name` 都没有 ⇒ 400 `addr or name is required`。
 `DELETE /api/upstreams/{id}` 不存在 ⇒ 404 `upstream not found`。
+
+**2.2.9 上游 SSRF / DNS-rebinding 口径**：`allow_private_ip=false`（默认）时，写入/探测期会
+尽早解析并拒绝内网地址（400，便于排障）；**真正的安全边界在连接层** —— UDP/TCP/DoH/DoH3
+对 hostname **只解析一次**，对**全部** IP 校验（任一 loopback / private / link-local / ULA /
+CGNAT / reserved ⇒ 整批拒绝），通过后只连这批已校验 IP（DoH/DoH3 仍保留原 hostname 的
+SNI / `:authority`）。因此“写入时解析到公网、连接时 rebinding 到 127.0.0.1/内网”不会改变
+实际连接目标。真实公网→内网 rebinding 无法在隔离环境安全复现，保障来自连接层单测
+（`ssrf_non_global_matrix_and_literal_gate`）与 `127.0.0.1:22` / `10.0.0.1` 写入 400 的动态实测。
+
+**2.2.9 变更（三处）**：
+
+1. **写期主机名解析失败 = fail-closed 400**（`无法解析 ⇒ 无法完成 SSRF 校验，禁止写入`）；
+   `allow_private_ip=true` 跳过解析闸门。**启动加载不阻断**：仅逐条 WARN（连接层运行时会
+   重新解析并拒绝私网），`check-config` 对"会被连接层拒绝"的上游逐条 WARN。
+2. **IPv6 过渡地址按内嵌 IPv4 判定**：NAT64 `64:ff9b::/96` + `nat64_prefixes` 声明的
+   自定义前缀（**2.3.1 起支持 RFC 6052 的 `/32 /40 /48 /56 /64 /96`**，各长度的内嵌位置
+   按 RFC 6052 §2.2 提取）、6to4 `2002::/16`、Teredo `2001::/32` 提取内嵌 v4（Teredo 按
+   RFC 4380 取反）后套用 v4 判据；内嵌公网放行、内嵌私网拒绝；其他 `64:ff9b:1::/48` 等
+   保留形态仍拒绝。订阅路径共用该判据。**自定义前缀最多 16 条**（不含始终生效的 WKP）；
+   非法长度 / 主机位非零 / 超限 ⇒ 400 / rc=2。**2.3.2（P3-04）起前缀集合不允许重叠**
+   （含与始终生效的 WKP `64:ff9b::/96` 重叠；同一前缀重复仍幂等去重），运行期
+   `Nat64Table::find` 取**最长前缀匹配**（`/96` 优先于 `/64` 等）；重叠 ⇒
+   `PUT /api/config` 400 / `check-config` rc=2 / 启动 exit 2。
+3. **2.3.0（P2-01）/ 2.3.1（P3-01/P3-05）/ 2.3.2（P3-03）/ 2.3.3（P3-02）既有私网上游的兼容改为只读 overlay**：仅
+   「enabled + `allow_private_ip` 键**缺失** + 私网**字面量**，或**本地名**解析到私网」在
+   `ResolverConfig` 内存 overlay（**2.3.1 起以 `host + port` 为稳定键**：无 id/重复 id 的
+   上游也能命中）中补 `true` 并逐条 WARN；**显式 `false` 被尊重**（只 WARN「连接层将拒绝」，
+   不改 true）；overlay **绝不进入可持久化 cfg**，订阅刷新 / `PUT` 写盘不会把 false/缺失变成
+   true。**2.3.2 起自动兼容只覆盖本地名**（无点单标签 / `localhost` / `.local` / `.lan` /
+   `.internal` / `.home.arpa`；**2.3.3 起再加 RFC 6761 的 `.localhost` 后缀**，如
+   `dns.localhost` / `app.localhost`）；**普通公网 FQDN 解析到私网只 WARN、不建立 overlay**，
+   连接层仍拒绝 —— 否则一个可被外部控制解析结果的名字会重新打开 DNS rebinding 授权窗口。
+   `compat_private_upstreams` 计数覆盖两类命中（本地名 overlay + 公网 FQDN 告警）。若本地名
+   的解析结果仍可能被外部控制，请显式写 `"allow_private_ip": false` 关闭（或改用固定地址）。
+   写路径（`POST/PUT /api/upstreams`）仍要求显式。
+4. **2.3.0（P3-04）写期 DNS 显式 opt-in**：每上游 `allow_unresolved`（默认 `false`）——
+   DNS 临时故障（解析失败/超时/空结果）时允许写入并 WARN；默认仍 fail-closed 400。
+   解析到内网仍拒绝（除非 `allow_private_ip=true`）。`check-config --offline` 跳过主机名
+   预检（只做字面量/IP/旧 `host:port` 判定），返回码语义不变。
+
+`PUT /api/upstreams/{id}` 的 `addr` 与 `POST` 同归一（2.2.9/P2-02）：`1.1.1.1:53` →
+`host=1.1.1.1` + `port=53`；带 scheme/路径、非法内嵌端口、残留冒号一律 400。
+
+控制面限速（2.3.0/P3-02 定稿）：全局每类上限（query 50/s、reprobe 5/s、写 30/s）保留，
+另加**按来源 IP 令牌桶 30/s/来源**；超限 429 + `Retry-After`。
+
+**受信反代（`api.trusted_proxies`，默认 `[]`）**：仅当 TCP 对端命中列表才采信
+`X-Forwarded-For`，从右往左取**最右侧非受信地址**作为来源键（全部受信取最左）；
+非受信对端的 XFF 一律忽略（可伪造，不参与限速）。**2.3.1（P3-02）**：
+* 多个 `X-Forwarded-For` header **先按出现顺序合并**再取最右非受信跳（旧实现只读第一条 ⇒
+  反代以"追加 header"工作时客户端伪造的第一条会胜出）；
+* 支持 `ip:port` 与 `[v6]:port` 形态；IPv4-mapped（`::ffff:a.b.c.d`）归一回 IPv4 再匹配；
+* **2.3.2（P3-02）**：IPv4-mapped 的**前缀长度**也有同样约束 —— `::ffff:a.b.c.d/N` 只有
+  **`N >= 96`** 才能归一为 IPv4 `/(N-96)`（`/96` = 单个 IPv4，`/104` = IPv4 `/8`）；
+  **`N = 1..95` 显式拒绝**（无法换算成 IPv4 前缀，旧实现会掩码回绕）⇒
+  `PUT` 400 / `check-config` rc=2 / 启动 exit 2；
+* `api.trusted_proxies` **拒绝 `0.0.0.0/0` / `::/0`**（前缀 0 = 任意对端受信 ⇒ XFF 可被任意
+  伪造）：`PUT` 400 / `check-config` rc=2 / 启动 exit 2。
+来源桶表有**硬上限 4096** + 空闲 ≥60s 清理 + LRU 逐出，活跃来源洪泛也不会无限增长。
+
+body guard（P3-03）流式限长 2 MiB：超限 413 JSON；**客户端读取中断回 400**（不再误报 413）。
 
 
 ### 4.6 `GET /api/logs`（4 顶层键 + 事件 12 字段）
@@ -963,7 +1045,7 @@ ebpdns_state_missing_parts
 | 门 | 脚本 | 判据 |
 |---|---|---|
 | 接口键集 | `_interface_keys.py` | 四个标记块 + persist 表 + `Pipeline{}` + qtype 名单 == 隔离实例逐键 |
-| 配置键集 | `_config_keys.py` | 模板 **79** + 运行期 2 == `/api/config` **81**；`README` 配置表登记三个运行期只读键 |
+| 配置键集 | `_config_keys.py` | 模板 **81** + 运行期 2 == `/api/config` **83**；`README` 配置表登记三个运行期只读键 |
 | 文档计数 | `_doc_counts.py` | 声明数字 == 标记块行数 == 字段表行数；qtype 总数 == `constants.rs` |
 | 版本/契约 | `_version_consistency.py` | 七处同版本 + 四条文档各含两条契约 |
 
