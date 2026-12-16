@@ -1,0 +1,9 @@
+# Rust 工具链固定配置；工具链版本由 [toolchain] channel 单一指定。
+# 产品版本单一来源 = 根 Cargo.toml 的 [workspace.package] version。
+# 默认使用 stable。
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy", "rust-src"]
+targets = ["wasm32-unknown-unknown"]
+
+# 前端构建还需 wasm-bindgen-cli（与 wasm-bindgen 版本一致）。
